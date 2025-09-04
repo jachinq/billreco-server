@@ -1,0 +1,11 @@
+[workspace]
+# 使用 cargo 最新的解析算法
+resolver = "3"
+
+members = [ "crates/lib-sql", "crates/lib-json" , "app", "crates/lib-log"]
+
+[workspace.dependencies]
+lib-json = { path = "crates/lib-json" }
+lib-sql = { path = "crates/lib-sql" }
+lib-log = { path = "crates/lib-log" }
+chrono = "0.4.39"
