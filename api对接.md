@@ -219,7 +219,26 @@ Authorization: Bearer {token}
 }
 ```
 
-### 1.6 修改密码
+### 1.6 验证Token
+
+**请求**
+```http
+POST /auth/verify
+Authorization: Bearer {token}
+```
+
+**响应**
+```json
+{
+  "code": 200,
+  "message": "success",
+  "data": {
+    "token": "string"
+  }
+}
+```
+
+### 1.7 修改密码
 
 **请求**
 ```http
@@ -235,7 +254,7 @@ Authorization: Bearer {token}
 }
 ```
 
-### 1.7 重置密码
+### 1.8 重置密码
 
 **请求**
 ```http

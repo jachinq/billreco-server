@@ -1,9 +1,33 @@
-use lib_sql::{sources::Dao, traits::Table};
+use lib_json::types::Type;
+use lib_sql::{sources::Dao, traits::{CommInterface, Table}, utils::{Operator, Search}};
 use serde::{Deserialize, Serialize};
+
+use crate::utils::auth::init_user;
+
 
 // 定义 init_table 函数，用于初始化数据库表
 pub fn init_table() -> Result<(), lib_sql::traits::Error> {
     init_table_user()?;
+    init_table_account()?;
+    init_table_category()?;
+    init_table_bill()?;
+    Ok(())
+}
+
+// 定义 init_data 函数，用于初始化默认的用户
+pub fn init_data() -> Result<(), lib_sql::traits::Error> {
+
+    let dao = Dao::new()?;
+
+    let user = init_user();
+    let mut search = Search::default();
+    search.matcher.and("username", Operator::Eq, Type::String(user.username.to_string()));
+    let users = dao.list::<User>(&mut search)?;
+    if users.len() > 0 {
+        return Ok(());
+    }
+
+    dao.add(user)?;
     Ok(())
 }
 
@@ -21,6 +45,10 @@ pub struct User {
 impl Table for User {
     fn id() -> &'static str {
         "id"
+    }
+
+    fn id_auto_increase() -> bool {
+        true
     }
 
     fn columns() -> Vec<&'static str> {
@@ -60,11 +88,271 @@ impl Table for User {
 fn init_table_user() -> Result<(), lib_sql::traits::Error> {
     let dao = Dao::new()?;
     let sql = r#"CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY,
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT NOT NULL,
             password TEXT NOT NULL,
             email TEXT NOT NULL,
             created_at INTEGER NOT NULL
+        )"#;
+    dao.create_table(sql)
+}
+
+// 定义 Account 结构体
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Account {
+    pub id: i32,
+    pub user_id: i32,
+    pub name: String,
+    pub account_type: String, // bank, cash, credit, alipay, wechat, other
+    pub balance: f64,
+    pub color: String,
+    pub description: String,
+    pub created_at: i32,
+    pub updated_at: i32,
+}
+
+// 实现 Table 特征，实现 Account 表的相关操作
+impl Table for Account {
+    fn id() -> &'static str {
+        "id"
+    }
+
+    fn id_auto_increase() -> bool {
+        true
+    }
+
+    fn columns() -> Vec<&'static str> {
+        vec!["id", "user_id", "name", "account_type", "balance", "color", "description", "created_at", "updated_at"]
+    }
+
+    fn id_value(&self) -> String {
+        self.id.to_string()
+    }
+
+    fn table_name() -> &'static str {
+        "accounts"
+    }
+
+    fn from_json_object(v: &lib_json::object::JsonObject) -> Result<Self, lib_sql::traits::Error> {
+        let mut account = Self::default();
+        account.id = v.get_i32("id").unwrap_or(0);
+        account.user_id = v.get_i32("user_id").unwrap_or(0);
+        account.name = v.get_str("name").unwrap_or("").to_string();
+        account.account_type = v.get_str("account_type").unwrap_or("").to_string();
+        account.balance = v.get_f64("balance").unwrap_or(0.0);
+        account.color = v.get_str("color").unwrap_or("").to_string();
+        account.description = v.get_str("description").unwrap_or("").to_string();
+        account.created_at = v.get_i32("created_at").unwrap_or(0);
+        account.updated_at = v.get_i32("updated_at").unwrap_or(0);
+        Ok(account)
+    }
+
+    fn to_json_object(&self) -> Result<lib_json::object::JsonObject, lib_sql::traits::Error> {
+        let mut obj = lib_json::object::JsonObject::new();
+        obj.set_i32("id", self.id);
+        obj.set_i32("user_id", self.user_id);
+        obj.set_str("name", &self.name);
+        obj.set_str("account_type", &self.account_type);
+        obj.set_f64("balance", self.balance);
+        obj.set_str("color", &self.color);
+        obj.set_str("description", &self.description);
+        obj.set_i32("created_at", self.created_at);
+        obj.set_i32("updated_at", self.updated_at);
+        Ok(obj)
+    }
+}
+
+// 创建账户表
+fn init_table_account() -> Result<(), lib_sql::traits::Error> {
+    let dao = Dao::new()?;
+    let sql = r#"CREATE TABLE IF NOT EXISTS accounts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            account_type TEXT NOT NULL,
+            balance REAL NOT NULL DEFAULT 0.0,
+            color TEXT NOT NULL DEFAULT '#FF5722',
+            description TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )"#;
+    dao.create_table(sql)
+}
+
+// 定义 Category 结构体
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Category {
+    pub id: i32,
+    pub user_id: i32,
+    pub name: String,
+    pub category_type: String, // expense, income
+    pub icon: String,
+    pub color: String,
+    pub parent_id: Option<i32>,
+    pub created_at: i32,
+    pub updated_at: i32,
+}
+
+// 实现 Table 特征，实现 Category 表的相关操作
+impl Table for Category {
+    fn id() -> &'static str {
+        "id"
+    }
+
+    fn id_auto_increase() -> bool {
+        true
+    }
+
+    fn columns() -> Vec<&'static str> {
+        vec!["id", "user_id", "name", "category_type", "icon", "color", "parent_id", "created_at", "updated_at"]
+    }
+
+    fn id_value(&self) -> String {
+        self.id.to_string()
+    }
+
+    fn table_name() -> &'static str {
+        "categories"
+    }
+
+    fn from_json_object(v: &lib_json::object::JsonObject) -> Result<Self, lib_sql::traits::Error> {
+        let mut category = Self::default();
+        category.id = v.get_i32("id").unwrap_or(0);
+        category.user_id = v.get_i32("user_id").unwrap_or(0);
+        category.name = v.get_str("name").unwrap_or("").to_string();
+        category.category_type = v.get_str("category_type").unwrap_or("").to_string();
+        category.icon = v.get_str("icon").unwrap_or("").to_string();
+        category.color = v.get_str("color").unwrap_or("").to_string();
+        category.parent_id = v.get_i32("parent_id");
+        category.created_at = v.get_i32("created_at").unwrap_or(0);
+        category.updated_at = v.get_i32("updated_at").unwrap_or(0);
+        Ok(category)
+    }
+
+    fn to_json_object(&self) -> Result<lib_json::object::JsonObject, lib_sql::traits::Error> {
+        let mut obj = lib_json::object::JsonObject::new();
+        obj.set_i32("id", self.id);
+        obj.set_i32("user_id", self.user_id);
+        obj.set_str("name", &self.name);
+        obj.set_str("category_type", &self.category_type);
+        obj.set_str("icon", &self.icon);
+        obj.set_str("color", &self.color);
+        if let Some(parent_id) = self.parent_id {
+            obj.set_i32("parent_id", parent_id);
+        }
+        obj.set_i32("created_at", self.created_at);
+        obj.set_i32("updated_at", self.updated_at);
+        Ok(obj)
+    }
+}
+
+// 创建分类表
+fn init_table_category() -> Result<(), lib_sql::traits::Error> {
+    let dao = Dao::new()?;
+    let sql = r#"CREATE TABLE IF NOT EXISTS categories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            category_type TEXT NOT NULL,
+            icon TEXT NOT NULL DEFAULT '',
+            color TEXT NOT NULL DEFAULT '#FF5722',
+            parent_id INTEGER,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )"#;
+    dao.create_table(sql)
+}
+
+// 定义 Bill 结构体
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Bill {
+    pub id: i32,
+    pub user_id: i32,
+    pub bill_type: String, // expense, income, transfer
+    pub amount: f64,
+    pub category_id: Option<i32>,
+    pub account_id: i32,
+    pub target_account_id: Option<i32>,
+    pub description: String,
+    pub date: String, // YYYY-MM-DD
+    pub created_at: i32,
+    pub updated_at: i32,
+}
+
+// 实现 Table 特征，实现 Bill 表的相关操作
+impl Table for Bill {
+    fn id() -> &'static str {
+        "id"
+    }
+
+    fn id_auto_increase() -> bool {
+        true
+    }
+    
+    fn columns() -> Vec<&'static str> {
+        vec!["id", "user_id", "bill_type", "amount", "category_id", "account_id", "target_account_id", "description", "date", "created_at", "updated_at"]
+    }
+
+    fn id_value(&self) -> String {
+        self.id.to_string()
+    }
+
+    fn table_name() -> &'static str {
+        "bills"
+    }
+
+    fn from_json_object(v: &lib_json::object::JsonObject) -> Result<Self, lib_sql::traits::Error> {
+        let mut bill = Self::default();
+        bill.id = v.get_i32("id").unwrap_or(0);
+        bill.user_id = v.get_i32("user_id").unwrap_or(0);
+        bill.bill_type = v.get_str("bill_type").unwrap_or("").to_string();
+        bill.amount = v.get_f64("amount").unwrap_or(0.0);
+        bill.category_id = v.get_i32("category_id");
+        bill.account_id = v.get_i32("account_id").unwrap_or(0);
+        bill.target_account_id = v.get_i32("target_account_id");
+        bill.description = v.get_str("description").unwrap_or("").to_string();
+        bill.date = v.get_str("date").unwrap_or("").to_string();
+        bill.created_at = v.get_i32("created_at").unwrap_or(0);
+        bill.updated_at = v.get_i32("updated_at").unwrap_or(0);
+        Ok(bill)
+    }
+
+    fn to_json_object(&self) -> Result<lib_json::object::JsonObject, lib_sql::traits::Error> {
+        let mut obj = lib_json::object::JsonObject::new();
+        obj.set_i32("id", self.id);
+        obj.set_i32("user_id", self.user_id);
+        obj.set_str("bill_type", &self.bill_type);
+        obj.set_f64("amount", self.amount);
+        if let Some(category_id) = self.category_id {
+            obj.set_i32("category_id", category_id);
+        }
+        obj.set_i32("account_id", self.account_id);
+        if let Some(target_account_id) = self.target_account_id {
+            obj.set_i32("target_account_id", target_account_id);
+        }
+        obj.set_str("description", &self.description);
+        obj.set_str("date", &self.date);
+        obj.set_i32("created_at", self.created_at);
+        obj.set_i32("updated_at", self.updated_at);
+        Ok(obj)
+    }
+}
+
+// 创建账单表
+fn init_table_bill() -> Result<(), lib_sql::traits::Error> {
+    let dao = Dao::new()?;
+    let sql = r#"CREATE TABLE IF NOT EXISTS bills (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            bill_type TEXT NOT NULL,
+            amount REAL NOT NULL,
+            category_id INTEGER,
+            account_id INTEGER NOT NULL,
+            target_account_id INTEGER,
+            description TEXT NOT NULL DEFAULT '',
+            date TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
         )"#;
     dao.create_table(sql)
 }

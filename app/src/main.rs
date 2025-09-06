@@ -17,6 +17,8 @@ mod controller_category;
 mod controller_auth;
 mod controller_statistics;
 mod model;
+mod middleware;
+mod utils;
 
 use controller_account::*;
 use controller_bill::*;
@@ -43,6 +45,10 @@ async fn main() -> io::Result<()> {
         log::log_err(&format!("init_table error: {:?}", e));
         return Err(io::Error::new(io::ErrorKind::Other, "init_table error"));
     };
+    if let Err(e) = init_data() {
+        log::log_err(&format!("init_table error: {:?}", e));
+        return Err(io::Error::new(io::ErrorKind::Other, "init_table error"));
+    };
 
 
     let web_dir = "";
@@ -58,12 +64,54 @@ async fn main() -> io::Result<()> {
                     .allow_any_method() // 允许所有方法，如 GET, POST, PUT, DELETE 等
                     .allow_any_header(), // 允许所有请求头，你可以根据需要更改为特定的请求头
             )
-            .route("/auth/me", web::get().to(handle_me))
+            // 认证相关路由
+            .route("/api/auth/me", web::get().to(handle_me))
+            .route("/api/auth/login", web::post().to(handle_login))
+            .route("/api/auth/register", web::post().to(handle_register))
+            .route("/api/auth/logout", web::post().to(handle_logout))
+            .route("/api/auth/refresh", web::post().to(handle_refresh))
+            .route("/api/auth/verify", web::post().to(handle_verify))
+            .route("/api/auth/password", web::put().to(handle_change_password))
+            .route("/api/auth/reset-password", web::post().to(handle_reset_password))
+            
+            // 账户相关路由
+            .route("/api/accounts", web::get().to(handle_list_accounts))
+            .route("/api/accounts", web::post().to(handle_create_account))
+            .route("/api/accounts/assets", web::get().to(handle_get_total_assets))
+            .route("/api/accounts/{id}", web::get().to(handle_get_account))
+            .route("/api/accounts/{id}", web::put().to(handle_update_account))
+            .route("/api/accounts/{id}", web::delete().to(handle_delete_account))
+            .route("/api/accounts/{id}/balance", web::get().to(handle_get_account_balance))
+            
+            // 分类相关路由
+            .route("/api/categories", web::get().to(handle_list_categories))
+            .route("/api/categories", web::post().to(handle_create_category))
+            .route("/api/categories/stats", web::get().to(handle_get_category_stats))
+            .route("/api/categories/{id}", web::put().to(handle_update_category))
+            .route("/api/categories/{id}", web::delete().to(handle_delete_category))
+            
+            // 账单相关路由
+            .route("/api/bills", web::get().to(handle_list_bills))
+            .route("/api/bills", web::post().to(handle_create_bill))
+            .route("/api/bills/batch", web::delete().to(handle_batch_delete_bills))
+            .route("/api/bills/recent", web::get().to(handle_recent_bills))
+            .route("/api/bills/search", web::get().to(handle_search_bills))
+            .route("/api/bills/{id}", web::get().to(handle_get_bill))
+            .route("/api/bills/{id}", web::put().to(handle_update_bill))
+            .route("/api/bills/{id}", web::delete().to(handle_delete_bill))
+            
+            // 统计相关路由
+            .route("/api/statistics", web::get().to(handle_get_statistics))
+            .route("/api/statistics/monthly", web::get().to(handle_monthly_statistics))
+            .route("/api/statistics/trend", web::get().to(handle_trend_statistics))
+            .route("/api/statistics/categories", web::get().to(handle_category_statistics))
+            .route("/api/statistics/current-month", web::get().to(handle_current_month_statistics))
+            .route("/api/statistics/yearly", web::get().to(handle_yearly_statistics))
             .wrap(Logger::default()) // 日志记录中间件
             .app_data(web::JsonConfig::default().error_handler(handle_server_error)) //
             .app_data(web::Data::new(AppState {}))
             
-            .service(actix_files::Files::new("/", &web_dir).index_file("index.html"))
+            // .service(actix_files::Files::new("/", &web_dir).index_file("index.html"))
             .default_service(web::get().to(handle_all_others))
     })
     .bind(&format!("{}:{}", ip, port))?

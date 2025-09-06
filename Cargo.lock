@@ -334,10 +334,12 @@ dependencies = [
  "actix-cors",
  "actix-files",
  "actix-web",
+ "chrono",
  "env_logger",
  "lib-json",
  "lib-log",
  "lib-sql",
+ "md5",
  "serde",
  "serde_json",
  "tokio",
@@ -455,6 +457,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-link",
 ]
@@ -1035,6 +1038,12 @@ name = "log"
 version = "0.4.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34080505efa8e45a4b816c349525ebe327ceaa8559756f0356cba97ef3bf7432"
+
+[[package]]
+name = "md5"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "490cc448043f947bae3cbee9c203358d62dbee0db12107a74be5c30ccfd09771"
 
 [[package]]
 name = "memchr"

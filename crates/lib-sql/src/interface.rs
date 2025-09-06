@@ -8,12 +8,12 @@ use sqlite::{Connection, State, Statement};
 
 // 为 sqlite 实现通用接口
 impl CommInterface for Dao<Connection> {
-    fn list<T: Table>(&self, search_arg: &mut Search) -> Result<Vec<T>, Error> {
+    fn list<T: Table>(&self, search: &mut Search) -> Result<Vec<T>, Error> {
         let table_name = T::table_name();
 
         // 查询总数
-        if search_arg.is_seach_total() {
-            let mut count = search_arg.clone();
+        if search.is_seach_total() {
+            let mut count = search.clone();
             count.fileds = "count(*) as cnt".to_string();
             let count = count.parse(table_name);
             let statement = self.connect.prepare(&count);
@@ -25,14 +25,14 @@ impl CommInterface for Dao<Connection> {
             let mut statement = statement.unwrap();
             while let Ok(State::Row) = statement.next() {
                 let cnt = statement.read::<i64, _>("cnt").unwrap();
-                search_arg.total = cnt;
+                search.total = cnt;
                 break;
             }
         }
 
         // 查列表数据
         let mut query = format!("SELECT * FROM {}", table_name);
-        let condition = search_arg.parse(table_name);
+        let condition = search.parse(table_name);
         if !condition.is_empty() {
             query = condition;
             println!("query={}", query);
@@ -109,6 +109,9 @@ impl CommInterface for Dao<Connection> {
         let mut values = vec![];
         let object = entity.to_json_object().unwrap();
         for column in T::columns() {
+            if column == T::id() && T::id_auto_increase() { // 需要自增的id字段不处理
+                continue;
+            }
             if let Some(v) = object.get_data(column) {
                 match v {
                     _ => {

@@ -14,6 +14,9 @@ pub enum Error {
 pub trait Table: Sized {
     /// 表的主键，如 "id"
     fn id() -> &'static str;
+    
+    /// 表的主键是否自增
+    fn id_auto_increase() -> bool;
 
     /// 表的字段，如:
     /// ```
