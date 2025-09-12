@@ -29,7 +29,7 @@ pub struct UpdateCategoryRequest {
 }
 
 // 分类响应结构体
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Clone, Default)]
 pub struct CategoryResponse {
     pub id: i32,
     pub name: String,
@@ -82,7 +82,7 @@ impl From<Category> for CategoryResponse {
 }
 
 // 构建分类树结构
-fn build_category_tree(categories: Vec<Category>) -> Vec<CategoryResponse> {
+pub fn build_category_tree(categories: Vec<Category>) -> Vec<CategoryResponse> {
     let mut category_map = std::collections::HashMap::new();
     let mut root_categories = Vec::new();
 
@@ -93,7 +93,7 @@ fn build_category_tree(categories: Vec<Category>) -> Vec<CategoryResponse> {
     }
 
     // 构建树结构
-    let mut all_categories: Vec<CategoryResponse> = category_map.into_values().collect();
+    let all_categories: Vec<CategoryResponse> = category_map.into_values().collect();
     let mut children_map: std::collections::HashMap<i32, Vec<CategoryResponse>> = std::collections::HashMap::new();
 
     for category in all_categories.iter() {
@@ -144,8 +144,8 @@ pub async fn handle_list_categories(query: web::Query<std::collections::HashMap<
         categories
     };
 
-    let category_tree = build_category_tree(filtered_categories);
-    HttpResponse::Ok().json(JsonResult::success(category_tree))
+    // let category_tree = build_category_tree(filtered_categories);
+    HttpResponse::Ok().json(JsonResult::success(filtered_categories))
 }
 
 // 3.2 创建分类

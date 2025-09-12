@@ -3,7 +3,7 @@
 use actix_cors::Cors;
 use actix_files::NamedFile;
 use actix_web::middleware::Logger;
-use actix_web::{web, App, HttpServer};
+use actix_web::{web, App, HttpResponse, HttpServer};
 use app::JsonResult;
 use env_logger::Env;
 use lib_log::log;
@@ -107,9 +107,14 @@ async fn main() -> io::Result<()> {
             .route("/api/statistics/categories", web::get().to(handle_category_statistics))
             .route("/api/statistics/current-month", web::get().to(handle_current_month_statistics))
             .route("/api/statistics/yearly", web::get().to(handle_yearly_statistics))
+            
+            // 心跳路由
+            .route("/api/ping", web::route().to(handle_ping))
+
             .wrap(Logger::default()) // 日志记录中间件
             .app_data(web::JsonConfig::default().error_handler(handle_server_error)) //
             .app_data(web::Data::new(AppState {}))
+            
             
             // .service(actix_files::Files::new("/", &web_dir).index_file("index.html"))
             .default_service(web::get().to(handle_all_others))
@@ -117,6 +122,11 @@ async fn main() -> io::Result<()> {
     .bind(&format!("{}:{}", ip, port))?
     .run()
     .await
+}
+
+// 心跳
+async fn handle_ping() -> HttpResponse {
+    HttpResponse::Ok().json("pong")
 }
 
 // 处理所有其他请求，重定向到 index.html

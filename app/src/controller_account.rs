@@ -5,7 +5,7 @@ use actix_web::{web, HttpRequest, HttpResponse, Responder};
 use serde::{Deserialize, Serialize};
 use chrono::Utc;
 
-use crate::{JsonResult, model::Account, require_auth};
+use crate::{model::{Account, User}, JsonResult};
 use lib_sql::{sources::Dao, traits::CommInterface};
 
 // 创建账户请求结构体
@@ -76,9 +76,9 @@ impl From<Account> for AccountResponse {
 }
 
 // 2.1 获取账户列表
-pub async fn handle_list_accounts(req: HttpRequest) -> impl Responder {
+pub async fn handle_list_accounts(user: User) -> impl Responder {
     // 验证用户身份
-    let user_id = require_auth!(req);
+    let user_id = user.id;
     
     let dao = match Dao::new() {
         Ok(dao) => dao,

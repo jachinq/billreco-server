@@ -5,7 +5,7 @@ use actix_web::{web, HttpRequest, HttpResponse, Responder};
 use serde::{Deserialize, Serialize};
 use chrono::Utc;
 
-use crate::{model::User, utils::{auth::*}, JsonResult};
+use crate::{middleware::auth::create_jwt, model::User, utils::auth::*, JsonResult};
 use lib_sql::{sources::Dao, traits::CommInterface};
 
 // 结构体
@@ -113,7 +113,7 @@ pub async fn handle_login(req: web::Json<LoginRequest>) -> impl Responder {
     }
 
     // 生成 token 并返回用户信息
-    let token = generate_token(user.id);
+    let token = create_jwt(&user.id);
     let response = LoginResponse {
         user: UserResponse::from(user.clone()),
         token,
@@ -190,12 +190,9 @@ pub async fn handle_register(req: web::Json<RegisterRequest>) -> impl Responder 
 }
 
 // 1.3 获取当前用户信息
-pub async fn handle_me(req: HttpRequest) -> impl Responder {
+pub async fn handle_me(user: User) -> impl Responder {
     // 从中间件中获取当前用户 ID
-    let user_id = match get_current_user_id(&req) {
-        Ok(id) => id,
-        Err(response) => return response,
-    };
+    let user_id = user.id;
 
     let dao = match Dao::new() {
         Ok(dao) => dao,
@@ -331,7 +328,7 @@ pub async fn handle_verify(req: HttpRequest) -> impl Responder {
 }
 
 // 1.7 修改密码
-pub async fn handle_change_password(req: web::Json<ChangePasswordRequest>) -> impl Responder {
+pub async fn handle_change_password(req: web::Json<ChangePasswordRequest>, user: User) -> impl Responder {
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -340,7 +337,7 @@ pub async fn handle_change_password(req: web::Json<ChangePasswordRequest>) -> im
         }
     };
 
-    // 获取当前用户（这里简单使用用户 ID 1）
+    // 获取当前用户
     let users = match dao.list_all::<User>() {
         Ok(users) => users,
         Err(e) => {
@@ -349,7 +346,7 @@ pub async fn handle_change_password(req: web::Json<ChangePasswordRequest>) -> im
         }
     };
 
-    let user = users.iter().find(|u| u.id == 1);
+    let user = users.iter().find(|u| u.id == user.id);
     if user.is_none() {
         return HttpResponse::NotFound()
             .json(JsonResult::<()>::error("User not found"));
@@ -359,8 +356,8 @@ pub async fn handle_change_password(req: web::Json<ChangePasswordRequest>) -> im
     
     // 验证旧密码
     if !verify_password(&req.old_password, &user.password) {
-        return HttpResponse::Unauthorized()
-            .json(JsonResult::<()>::error("Old password is incorrect"));
+        return HttpResponse::InternalServerError()
+            .json(JsonResult::<()>::error("旧密码不正确"));
     }
 
     // 更新密码

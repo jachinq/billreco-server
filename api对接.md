@@ -718,6 +718,21 @@ Authorization: Bearer {token}
 **查询参数**
 - `days` (可选): 天数，默认 7
 
+**响应**
+```json
+{
+  "code": 200,
+  "message": "success",
+  "data": [
+    {
+      "date": "2023-01-01",
+      "expense": 100.00,
+      "income": 200.00
+    }
+  ]
+}
+```
+
 ### 5.4 获取分类统计
 
 **请求**
