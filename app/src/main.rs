@@ -16,6 +16,7 @@ mod controller_bill;
 mod controller_category;
 mod controller_auth;
 mod controller_statistics;
+mod controller_template;
 mod model;
 mod middleware;
 mod utils;
@@ -25,6 +26,7 @@ use controller_bill::*;
 use controller_category::*;
 use controller_auth::*;
 use controller_statistics::*;
+use controller_template::*;
 use model::*;
 
 // 应用状态
@@ -106,6 +108,17 @@ async fn main() -> io::Result<()> {
             .route("/api/statistics/categories", web::get().to(handle_category_statistics))
             .route("/api/statistics/current-month", web::get().to(handle_current_month_statistics))
             .route("/api/statistics/yearly", web::get().to(handle_yearly_statistics))
+            
+            // 模板相关路由
+            .route("/api/templates", web::get().to(handle_list_templates))
+            .route("/api/templates", web::post().to(handle_create_template))
+            .route("/api/templates/all", web::get().to(handle_list_all_templates))
+            .route("/api/templates/search", web::get().to(handle_search_templates))
+            .route("/api/templates/by-type", web::get().to(handle_get_templates_by_type))
+            .route("/api/templates/batch", web::delete().to(handle_batch_delete_templates))
+            .route("/api/templates/{id}", web::get().to(handle_get_template))
+            .route("/api/templates/{id}", web::put().to(handle_update_template))
+            .route("/api/templates/{id}", web::delete().to(handle_delete_template))
             
             // 心跳路由
             .route("/api/ping", web::route().to(handle_ping))

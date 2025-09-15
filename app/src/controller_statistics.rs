@@ -87,6 +87,7 @@ fn filter_bills_by_date(
         filtered.retain(|b| b.date.as_str() <= end);
     }
 
+    println!("Filtered bills: {} -> {}; form {:?} to {:?}", bills.len(), filtered.len(), start_date, end_date);
     filtered
 }
 

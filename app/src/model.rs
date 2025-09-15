@@ -11,6 +11,7 @@ pub fn init_table() -> Result<(), lib_sql::traits::Error> {
     init_table_account()?;
     init_table_category()?;
     init_table_bill()?;
+    init_table_template()?;
     Ok(())
 }
 
@@ -351,6 +352,106 @@ fn init_table_bill() -> Result<(), lib_sql::traits::Error> {
             target_account_id INTEGER,
             description TEXT NOT NULL DEFAULT '',
             date TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )"#;
+    dao.create_table(sql)
+}
+
+// 定义 Template 结构体
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Template {
+    pub id: i32,
+    pub user_id: i32,
+    pub name: String,
+    pub description: Option<String>,
+    pub bill_type: String, // expense, income, transfer
+    pub amount: Option<f64>,
+    pub category_id: Option<i32>,
+    pub account_id: Option<i32>,
+    pub target_account_id: Option<i32>,
+    pub created_at: i32,
+    pub updated_at: i32,
+}
+
+// 实现 Table 特征，实现 Template 表的相关操作
+impl Table for Template {
+    fn id() -> &'static str {
+        "id"
+    }
+
+    fn id_auto_increase() -> bool {
+        true
+    }
+    
+    fn columns() -> Vec<&'static str> {
+        vec!["id", "user_id", "name", "description", "bill_type", "amount", "category_id", "account_id", "target_account_id", "created_at", "updated_at"]
+    }
+
+    fn id_value(&self) -> String {
+        self.id.to_string()
+    }
+
+    fn table_name() -> &'static str {
+        "templates"
+    }
+
+    fn from_json_object(v: &lib_json::object::JsonObject) -> Result<Self, lib_sql::traits::Error> {
+        let mut template = Self::default();
+        template.id = v.get_i32("id").unwrap_or(0);
+        template.user_id = v.get_i32("user_id").unwrap_or(0);
+        template.name = v.get_str("name").unwrap_or("").to_string();
+        template.description = v.get_str("description").map(|s| s.to_string());
+        template.bill_type = v.get_str("bill_type").unwrap_or("").to_string();
+        template.amount = v.get_f64("amount");
+        template.category_id = v.get_i32("category_id");
+        template.account_id = v.get_i32("account_id");
+        template.target_account_id = v.get_i32("target_account_id");
+        template.created_at = v.get_i32("created_at").unwrap_or(0);
+        template.updated_at = v.get_i32("updated_at").unwrap_or(0);
+        Ok(template)
+    }
+
+    fn to_json_object(&self) -> Result<lib_json::object::JsonObject, lib_sql::traits::Error> {
+        let mut obj = lib_json::object::JsonObject::new();
+        obj.set_i32("id", self.id);
+        obj.set_i32("user_id", self.user_id);
+        obj.set_str("name", &self.name);
+        if let Some(ref description) = self.description {
+            obj.set_str("description", description);
+        }
+        obj.set_str("bill_type", &self.bill_type);
+        if let Some(amount) = self.amount {
+            obj.set_f64("amount", amount);
+        }
+        if let Some(category_id) = self.category_id {
+            obj.set_i32("category_id", category_id);
+        }
+        if let Some(account_id) = self.account_id {
+            obj.set_i32("account_id", account_id);
+        }
+        if let Some(target_account_id) = self.target_account_id {
+            obj.set_i32("target_account_id", target_account_id);
+        }
+        obj.set_i32("created_at", self.created_at);
+        obj.set_i32("updated_at", self.updated_at);
+        Ok(obj)
+    }
+}
+
+// 创建模板表
+fn init_table_template() -> Result<(), lib_sql::traits::Error> {
+    let dao = Dao::new()?;
+    let sql = r#"CREATE TABLE IF NOT EXISTS templates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT,
+            bill_type TEXT NOT NULL,
+            amount REAL,
+            category_id INTEGER,
+            account_id INTEGER,
+            target_account_id INTEGER,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
         )"#;
