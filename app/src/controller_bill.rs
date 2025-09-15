@@ -3,7 +3,6 @@
 
 use actix_web::{HttpResponse, Responder, web};
 use chrono::Utc;
-use lib_json::types::Type;
 use lib_log::log;
 use serde::{Deserialize, Serialize};
 
@@ -305,7 +304,7 @@ fn build_search(query: &std::collections::HashMap<String, String>) -> Option<Sea
     if let Some(keyword) = query.get("keyword") {
         if !keyword.trim().is_empty() {
             let mut matcher = Matcher::new();
-            matcher.or("description", Operator::Like, Type::String(keyword.clone()));
+            matcher.or("description", Operator::Like, keyword.clone());
             // 分类
             let dao = match Dao::new() {
                 Ok(dao) => dao,
@@ -629,13 +628,37 @@ pub async fn handle_delete_bill(path: web::Path<i32>) -> impl Responder {
     if bill.is_none() {
         return HttpResponse::NotFound().json(JsonResult::<()>::error("Bill not found"));
     }
+    let bill = bill.unwrap().clone();
 
-    match dao.delete(bill.unwrap().clone()) {
+    // 获取账户信息
+    let mut accounts = match dao.list_all::<Account>() {
+        Ok(accounts) => accounts,
+        Err(e) => {
+            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+                "Failed to fetch accounts: {:?}",
+                e
+            )));
+        }
+    };
+
+    // 先回滚账单对账户余额的影响
+    if let Err(e) = update_account_balance(&dao, &bill, &mut accounts, BalanceOperation::Revert) {
+        return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+            "Failed to revert bill balance: {}", e
+        )));
+    }
+
+    // 删除账单
+    match dao.delete(bill.clone()) {
         Ok(_) => HttpResponse::Ok().json(JsonResult::<()>::default()),
-        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-            "Failed to delete bill: {:?}",
-            e
-        ))),
+        Err(e) => {
+            // 如果删除失败，需要重新应用账单的影响来恢复状态
+            let _ = update_account_balance(&dao, &bill, &mut accounts, BalanceOperation::Apply);
+            HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+                "Failed to delete bill: {:?}",
+                e
+            )))
+        }
     }
 }
 
@@ -658,30 +681,66 @@ pub async fn handle_batch_delete_bills(req: web::Json<BatchDeleteRequest>) -> im
         }
     };
 
+    // 获取账户信息
+    let mut accounts = match dao.list_all::<Account>() {
+        Ok(accounts) => accounts,
+        Err(e) => {
+            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+                "Failed to fetch accounts: {:?}",
+                e
+            )));
+        }
+    };
+
     let mut deleted_count = 0;
+    let mut failed_bills = Vec::new();
+    
     for bill_id in &req.ids {
         if let Some(bill) = bills.iter().find(|b| b.id == *bill_id) {
-            if dao.delete(bill.clone()).is_ok() {
-                deleted_count += 1;
+            // 先回滚账单对账户余额的影响
+            if let Err(e) = update_account_balance(&dao, bill, &mut accounts, BalanceOperation::Revert) {
+                log::log_err(&format!("Failed to revert balance for bill {}: {}", bill_id, e));
+                failed_bills.push(*bill_id);
+                continue;
+            }
+            
+            // 删除账单
+            match dao.delete(bill.clone()) {
+                Ok(_) => {
+                    deleted_count += 1;
+                }
+                Err(e) => {
+                    // 如果删除失败，重新应用账单的影响来恢复状态
+                    let _ = update_account_balance(&dao, bill, &mut accounts, BalanceOperation::Apply);
+                    log::log_err(&format!("Failed to delete bill {}: {:?}", bill_id, e));
+                    failed_bills.push(*bill_id);
+                }
             }
         }
     }
 
-    HttpResponse::Ok().json(JsonResult::success(format!(
-        "Deleted {} bills",
-        deleted_count
-    )))
+    let message = if failed_bills.is_empty() {
+        format!("Successfully deleted {} bills", deleted_count)
+    } else {
+        format!(
+            "Deleted {} bills, failed to delete {} bills (IDs: {:?})",
+            deleted_count,
+            failed_bills.len(),
+            failed_bills
+        )
+    };
+
+    HttpResponse::Ok().json(JsonResult::success(message))
 }
 
 // 4.7 获取最近账单
 pub async fn handle_recent_bills(
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> impl Responder {
-    log::log_info(&format!("@@@@@@@@@@Get recent bills {:?}", query));
 
     let limit = query
         .get("limit")
-        .and_then(|l| l.parse::<usize>().ok())
+        .and_then(|l| l.parse::<isize>().ok())
         .unwrap_or(10);
 
     let dao = match Dao::new() {
@@ -692,17 +751,19 @@ pub async fn handle_recent_bills(
         }
     };
 
-    let mut bills = match dao.list_all::<Bill>() {
+
+    let mut search = Search::default();
+    search.start = 0;
+    search.limit = limit;
+    search.sort.add("date", true);
+
+    let bills = match dao.list::<Bill>(&mut search) {
         Ok(bills) => bills,
         Err(e) => {
             return HttpResponse::InternalServerError()
                 .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
         }
     };
-
-    // 按创建时间排序并限制数量
-    bills.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    bills.truncate(limit);
 
     let accounts = dao.list_all::<Account>().unwrap_or_default();
     let categories = dao.list_all::<Category>().unwrap_or_default();

@@ -14,8 +14,11 @@ impl CommInterface for Dao<Connection> {
         // 查询总数
         if search.is_seach_total() {
             let mut count = search.clone();
+            count.start = 0;
+            count.limit = 1;
             count.fileds = "count(*) as cnt".to_string();
             let count = count.parse(table_name);
+            println!("count sql={}", count);
             let statement = self.connect.prepare(&count);
             if statement.is_err() {
                 if let Err(e) = statement {

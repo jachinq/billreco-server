@@ -51,8 +51,7 @@ async fn main() -> io::Result<()> {
     };
 
 
-    let web_dir = "";
-    let ip = "127.0.0.1";
+    let ip = "0.0.0.0";
     let port = 3000;
     log::log_info(&format!("Server started on http://{}:{}", ip, port));
     // 启动 HTTP 服务

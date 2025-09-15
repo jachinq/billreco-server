@@ -1,11 +1,14 @@
 // 账户相关接口
 #![allow(dead_code, unused_variables)]
 
-use actix_web::{web, HttpRequest, HttpResponse, Responder};
-use serde::{Deserialize, Serialize};
+use actix_web::{HttpResponse, Responder, web};
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 
-use crate::{model::{Account, User}, JsonResult};
+use crate::{
+    JsonResult,
+    model::{Account, User},
+};
 use lib_sql::{sources::Dao, traits::CommInterface};
 
 // 创建账户请求结构体
@@ -79,7 +82,7 @@ impl From<Account> for AccountResponse {
 pub async fn handle_list_accounts(user: User) -> impl Responder {
     // 验证用户身份
     let user_id = user.id;
-    
+
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -98,17 +101,15 @@ pub async fn handle_list_accounts(user: User) -> impl Responder {
                 .collect();
             HttpResponse::Ok().json(JsonResult::success(user_accounts))
         }
-        Err(e) => {
-            HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)))
-        }
+        Err(e) => HttpResponse::InternalServerError()
+            .json(JsonResult::<()>::error(&format!("Database error: {:?}", e))),
     }
 }
 
 // 2.2 获取账户详情
 pub async fn handle_get_account(path: web::Path<i32>) -> impl Responder {
     let account_id = path.into_inner();
-    
+
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -123,14 +124,11 @@ pub async fn handle_get_account(path: web::Path<i32>) -> impl Responder {
                 let account_response = AccountResponse::from(account.clone());
                 HttpResponse::Ok().json(JsonResult::success(account_response))
             } else {
-                HttpResponse::NotFound()
-                    .json(JsonResult::<()>::error("Account not found"))
+                HttpResponse::NotFound().json(JsonResult::<()>::error("Account not found"))
             }
         }
-        Err(e) => {
-            HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)))
-        }
+        Err(e) => HttpResponse::InternalServerError()
+            .json(JsonResult::<()>::error(&format!("Database error: {:?}", e))),
     }
 }
 
@@ -146,7 +144,7 @@ pub async fn handle_create_account(req: web::Json<CreateAccountRequest>) -> impl
 
     let now = Utc::now().timestamp() as i32;
     let new_account = Account {
-        id: 0, // 数据库会自动生成
+        id: 0,      // 数据库会自动生成
         user_id: 1, // 简单使用用户 ID 1，实际应从认证信息中获取
         name: req.name.clone(),
         account_type: req.account_type.clone(),
@@ -161,20 +159,23 @@ pub async fn handle_create_account(req: web::Json<CreateAccountRequest>) -> impl
         Ok(_) => {
             // 获取新创建的账户
             if let Ok(accounts) = dao.list_all::<Account>() {
-                if let Some(account) = accounts.iter().find(|a| a.name == req.name && a.user_id == 1) {
+                if let Some(account) = accounts
+                    .iter()
+                    .find(|a| a.name == req.name && a.user_id == 1)
+                {
                     let account_response = AccountResponse::from(account.clone());
                     return HttpResponse::Ok().json(JsonResult::success(account_response));
                 }
             }
-            
+
             // 如果找不到新创建的账户，返回基本信息
             let account_response = AccountResponse::from(new_account);
             HttpResponse::Ok().json(JsonResult::success(account_response))
         }
-        Err(e) => {
-            HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Failed to create account: {:?}", e)))
-        }
+        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+            "Failed to create account: {:?}",
+            e
+        ))),
     }
 }
 
@@ -184,7 +185,7 @@ pub async fn handle_update_account(
     req: web::Json<UpdateAccountRequest>,
 ) -> impl Responder {
     let account_id = path.into_inner();
-    
+
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -204,8 +205,7 @@ pub async fn handle_update_account(
 
     let account = accounts.iter().find(|a| a.id == account_id);
     if account.is_none() {
-        return HttpResponse::NotFound()
-            .json(JsonResult::<()>::error("Account not found"));
+        return HttpResponse::NotFound().json(JsonResult::<()>::error("Account not found"));
     }
 
     let mut updated_account = account.unwrap().clone();
@@ -233,17 +233,17 @@ pub async fn handle_update_account(
             let account_response = AccountResponse::from(updated_account);
             HttpResponse::Ok().json(JsonResult::success(account_response))
         }
-        Err(e) => {
-            HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Failed to update account: {:?}", e)))
-        }
+        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+            "Failed to update account: {:?}",
+            e
+        ))),
     }
 }
 
 // 2.5 删除账户
 pub async fn handle_delete_account(path: web::Path<i32>) -> impl Responder {
     let account_id = path.into_inner();
-    
+
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -263,23 +263,22 @@ pub async fn handle_delete_account(path: web::Path<i32>) -> impl Responder {
 
     let account = accounts.iter().find(|a| a.id == account_id);
     if account.is_none() {
-        return HttpResponse::NotFound()
-            .json(JsonResult::<()>::error("Account not found"));
+        return HttpResponse::NotFound().json(JsonResult::<()>::error("Account not found"));
     }
 
     match dao.delete(account.unwrap().clone()) {
         Ok(_) => HttpResponse::Ok().json(JsonResult::<()>::default()),
-        Err(e) => {
-            HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Failed to delete account: {:?}", e)))
-        }
+        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+            "Failed to delete account: {:?}",
+            e
+        ))),
     }
 }
 
 // 2.6 获取账户余额
 pub async fn handle_get_account_balance(path: web::Path<i32>) -> impl Responder {
     let account_id = path.into_inner();
-    
+
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -296,14 +295,11 @@ pub async fn handle_get_account_balance(path: web::Path<i32>) -> impl Responder 
                 };
                 HttpResponse::Ok().json(JsonResult::success(response))
             } else {
-                HttpResponse::NotFound()
-                    .json(JsonResult::<()>::error("Account not found"))
+                HttpResponse::NotFound().json(JsonResult::<()>::error("Account not found"))
             }
         }
-        Err(e) => {
-            HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)))
-        }
+        Err(e) => HttpResponse::InternalServerError()
+            .json(JsonResult::<()>::error(&format!("Database error: {:?}", e))),
     }
 }
 
@@ -320,20 +316,16 @@ pub async fn handle_get_total_assets() -> impl Responder {
     match dao.list_all::<Account>() {
         Ok(accounts) => {
             let total: f64 = accounts.iter().map(|a| a.balance).sum();
-            let account_responses: Vec<AccountResponse> = accounts
-                .into_iter()
-                .map(AccountResponse::from)
-                .collect();
-            
+            let account_responses: Vec<AccountResponse> =
+                accounts.into_iter().map(AccountResponse::from).collect();
+
             let response = AssetsResponse {
                 total,
                 accounts: account_responses,
             };
             HttpResponse::Ok().json(JsonResult::success(response))
         }
-        Err(e) => {
-            HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)))
-        }
+        Err(e) => HttpResponse::InternalServerError()
+            .json(JsonResult::<()>::error(&format!("Database error: {:?}", e))),
     }
 }

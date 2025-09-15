@@ -3,13 +3,13 @@
 
 use actix_web::{HttpResponse, Responder, web};
 use chrono::{Datelike, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
 
 use crate::{
     JsonResult,
     controller_category::build_category_tree,
-    model::{Account, Bill, Category},
+    model::{Bill, Category},
 };
 use lib_sql::{sources::Dao, traits::CommInterface};
 
