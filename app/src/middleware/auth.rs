@@ -13,9 +13,14 @@ use serde::{Deserialize, Serialize};
 const JWT_SECRET: &[u8] = b"C8pu5q5PQKAY1Uzpi2c7VqInOkadTh6l";
 
 /// 创建token
-pub fn create_jwt(id: &i32) -> String {
+pub fn create_jwt(id: &i32, remember: bool) -> String {
+    let expire_sec = if remember {
+        3600 * 24 * 365 // 1y
+    } else {
+        3600 // 1h
+    };
     let expiration = Utc::now()
-        .checked_add_signed(chrono::Duration::seconds(3600))
+        .checked_add_signed(chrono::Duration::seconds(expire_sec))
         .expect("valid timestamp")
         .timestamp();
 

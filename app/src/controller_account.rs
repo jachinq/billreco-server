@@ -133,7 +133,10 @@ pub async fn handle_get_account(path: web::Path<i32>) -> impl Responder {
 }
 
 // 2.3 创建账户
-pub async fn handle_create_account(req: web::Json<CreateAccountRequest>) -> impl Responder {
+pub async fn handle_create_account(
+    req: web::Json<CreateAccountRequest>,
+    user: User,
+) -> impl Responder {
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -144,8 +147,8 @@ pub async fn handle_create_account(req: web::Json<CreateAccountRequest>) -> impl
 
     let now = Utc::now().timestamp() as i32;
     let new_account = Account {
-        id: 0,      // 数据库会自动生成
-        user_id: 1, // 简单使用用户 ID 1，实际应从认证信息中获取
+        id: 0, // 数据库会自动生成
+        user_id: user.id,
         name: req.name.clone(),
         account_type: req.account_type.clone(),
         balance: req.balance,
@@ -183,6 +186,7 @@ pub async fn handle_create_account(req: web::Json<CreateAccountRequest>) -> impl
 pub async fn handle_update_account(
     path: web::Path<i32>,
     req: web::Json<UpdateAccountRequest>,
+    user: User,
 ) -> impl Responder {
     let account_id = path.into_inner();
 
@@ -210,6 +214,7 @@ pub async fn handle_update_account(
 
     let mut updated_account = account.unwrap().clone();
     updated_account.updated_at = Utc::now().timestamp() as i32;
+    updated_account.user_id = user.id;
 
     // 更新字段
     if let Some(name) = &req.name {
@@ -241,7 +246,7 @@ pub async fn handle_update_account(
 }
 
 // 2.5 删除账户
-pub async fn handle_delete_account(path: web::Path<i32>) -> impl Responder {
+pub async fn handle_delete_account(path: web::Path<i32>, user: User) -> impl Responder {
     let account_id = path.into_inner();
 
     let dao = match Dao::new() {
@@ -261,7 +266,9 @@ pub async fn handle_delete_account(path: web::Path<i32>) -> impl Responder {
         }
     };
 
-    let account = accounts.iter().find(|a| a.id == account_id);
+    let account = accounts
+        .iter()
+        .find(|a| a.id == account_id && a.user_id == user.id);
     if account.is_none() {
         return HttpResponse::NotFound().json(JsonResult::<()>::error("Account not found"));
     }
@@ -276,7 +283,7 @@ pub async fn handle_delete_account(path: web::Path<i32>) -> impl Responder {
 }
 
 // 2.6 获取账户余额
-pub async fn handle_get_account_balance(path: web::Path<i32>) -> impl Responder {
+pub async fn handle_get_account_balance(path: web::Path<i32>, user: User) -> impl Responder {
     let account_id = path.into_inner();
 
     let dao = match Dao::new() {
@@ -289,7 +296,10 @@ pub async fn handle_get_account_balance(path: web::Path<i32>) -> impl Responder 
 
     match dao.list_all::<Account>() {
         Ok(accounts) => {
-            if let Some(account) = accounts.iter().find(|a| a.id == account_id) {
+            if let Some(account) = accounts
+                .iter()
+                .find(|a| a.id == account_id && a.user_id == user.id)
+            {
                 let response = BalanceResponse {
                     balance: account.balance,
                 };
@@ -304,7 +314,7 @@ pub async fn handle_get_account_balance(path: web::Path<i32>) -> impl Responder 
 }
 
 // 2.7 获取所有账户总资产
-pub async fn handle_get_total_assets() -> impl Responder {
+pub async fn handle_get_total_assets(user: User) -> impl Responder {
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -315,9 +325,15 @@ pub async fn handle_get_total_assets() -> impl Responder {
 
     match dao.list_all::<Account>() {
         Ok(accounts) => {
-            let total: f64 = accounts.iter().map(|a| a.balance).sum();
-            let account_responses: Vec<AccountResponse> =
-                accounts.into_iter().map(AccountResponse::from).collect();
+            let accounts = accounts
+                .iter()
+                .filter(|a| a.user_id == user.id)
+                .collect::<Vec<_>>();
+            let total = accounts.iter().map(|a| a.balance).sum();
+            let account_responses = accounts
+                .into_iter()
+                .map(|a| AccountResponse::from(a.clone()))
+                .collect::<Vec<_>>();
 
             let response = AssetsResponse {
                 total,

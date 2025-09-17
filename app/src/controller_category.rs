@@ -1,11 +1,14 @@
 // 分类相关接口
 #![allow(dead_code, unused_variables)]
 
-use actix_web::{web, HttpResponse, Responder};
-use serde::{Deserialize, Serialize};
+use actix_web::{HttpResponse, Responder, web};
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 
-use crate::{JsonResult, model::Category};
+use crate::{
+    JsonResult,
+    model::{Category, User},
+};
 use lib_sql::{sources::Dao, traits::CommInterface};
 
 // 创建分类请求结构体
@@ -94,11 +97,15 @@ pub fn build_category_tree(categories: Vec<Category>) -> Vec<CategoryResponse> {
 
     // 构建树结构
     let all_categories: Vec<CategoryResponse> = category_map.into_values().collect();
-    let mut children_map: std::collections::HashMap<i32, Vec<CategoryResponse>> = std::collections::HashMap::new();
+    let mut children_map: std::collections::HashMap<i32, Vec<CategoryResponse>> =
+        std::collections::HashMap::new();
 
     for category in all_categories.iter() {
         if let Some(parent_id) = category.parent_id {
-            children_map.entry(parent_id).or_insert_with(Vec::new).push(category.clone());
+            children_map
+                .entry(parent_id)
+                .or_insert_with(Vec::new)
+                .push(category.clone());
         }
     }
 
@@ -107,7 +114,7 @@ pub fn build_category_tree(categories: Vec<Category>) -> Vec<CategoryResponse> {
         if let Some(children) = children_map.remove(&category.id) {
             category.children = children;
         }
-        
+
         if category.parent_id.is_none() {
             root_categories.push(category);
         }
@@ -117,7 +124,10 @@ pub fn build_category_tree(categories: Vec<Category>) -> Vec<CategoryResponse> {
 }
 
 // 3.1 获取分类列表
-pub async fn handle_list_categories(query: web::Query<std::collections::HashMap<String, String>>) -> impl Responder {
+pub async fn handle_list_categories(
+    query: web::Query<std::collections::HashMap<String, String>>,
+    user: User,
+) -> impl Responder {
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -134,8 +144,12 @@ pub async fn handle_list_categories(query: web::Query<std::collections::HashMap<
         }
     };
 
+    let categories = categories
+        .iter()
+        .filter(|c| c.user_id == user.id)
+        .collect::<Vec<_>>();
     // 过滤类型
-    let filtered_categories = if let Some(category_type) = query.get("type") {
+    let categories = if let Some(category_type) = query.get("type") {
         categories
             .into_iter()
             .filter(|c| c.category_type == *category_type)
@@ -145,11 +159,14 @@ pub async fn handle_list_categories(query: web::Query<std::collections::HashMap<
     };
 
     // let category_tree = build_category_tree(filtered_categories);
-    HttpResponse::Ok().json(JsonResult::success(filtered_categories))
+    HttpResponse::Ok().json(JsonResult::success(categories))
 }
 
 // 3.2 创建分类
-pub async fn handle_create_category(req: web::Json<CreateCategoryRequest>) -> impl Responder {
+pub async fn handle_create_category(
+    req: web::Json<CreateCategoryRequest>,
+    user: User,
+) -> impl Responder {
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -161,7 +178,7 @@ pub async fn handle_create_category(req: web::Json<CreateCategoryRequest>) -> im
     let now = Utc::now().timestamp() as i32;
     let new_category = Category {
         id: 0, // 数据库会自动生成
-        user_id: 1, // 简单使用用户 ID 1，实际应从认证信息中获取
+        user_id: user.id,
         name: req.name.clone(),
         category_type: req.category_type.clone(),
         icon: req.icon.clone(),
@@ -175,20 +192,23 @@ pub async fn handle_create_category(req: web::Json<CreateCategoryRequest>) -> im
         Ok(_) => {
             // 获取新创建的分类
             if let Ok(categories) = dao.list_all::<Category>() {
-                if let Some(category) = categories.iter().find(|c| c.name == req.name && c.user_id == 1) {
+                if let Some(category) = categories
+                    .iter()
+                    .find(|c| c.name == req.name && c.user_id == 1)
+                {
                     let category_response = CategoryResponse::from(category.clone());
                     return HttpResponse::Ok().json(JsonResult::success(category_response));
                 }
             }
-            
+
             // 如果找不到新创建的分类，返回基本信息
             let category_response = CategoryResponse::from(new_category);
             HttpResponse::Ok().json(JsonResult::success(category_response))
         }
-        Err(e) => {
-            HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Failed to create category: {:?}", e)))
-        }
+        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+            "Failed to create category: {:?}",
+            e
+        ))),
     }
 }
 
@@ -196,9 +216,10 @@ pub async fn handle_create_category(req: web::Json<CreateCategoryRequest>) -> im
 pub async fn handle_update_category(
     path: web::Path<i32>,
     req: web::Json<UpdateCategoryRequest>,
+    user: User,
 ) -> impl Responder {
     let category_id = path.into_inner();
-    
+
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -218,12 +239,12 @@ pub async fn handle_update_category(
 
     let category = categories.iter().find(|c| c.id == category_id);
     if category.is_none() {
-        return HttpResponse::NotFound()
-            .json(JsonResult::<()>::error("Category not found"));
+        return HttpResponse::NotFound().json(JsonResult::<()>::error("Category not found"));
     }
 
     let mut updated_category = category.unwrap().clone();
     updated_category.updated_at = Utc::now().timestamp() as i32;
+    updated_category.user_id = user.id;
 
     // 更新字段
     if let Some(name) = &req.name {
@@ -247,17 +268,17 @@ pub async fn handle_update_category(
             let category_response = CategoryResponse::from(updated_category);
             HttpResponse::Ok().json(JsonResult::success(category_response))
         }
-        Err(e) => {
-            HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Failed to update category: {:?}", e)))
-        }
+        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+            "Failed to update category: {:?}",
+            e
+        ))),
     }
 }
 
 // 3.4 删除分类
-pub async fn handle_delete_category(path: web::Path<i32>) -> impl Responder {
+pub async fn handle_delete_category(path: web::Path<i32>, user: User) -> impl Responder {
     let category_id = path.into_inner();
-    
+
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -275,35 +296,23 @@ pub async fn handle_delete_category(path: web::Path<i32>) -> impl Responder {
         }
     };
 
-    let category = categories.iter().find(|c| c.id == category_id);
+    let category = categories.iter().find(|c| c.id == category_id && c.user_id == user.id);
     if category.is_none() {
-        return HttpResponse::NotFound()
-            .json(JsonResult::<()>::error("Category not found"));
+        return HttpResponse::NotFound().json(JsonResult::<()>::error("Category not found"));
     }
 
     // 检查是否有子分类
     if categories.iter().any(|c| c.parent_id == Some(category_id)) {
-        return HttpResponse::BadRequest()
-            .json(JsonResult::<()>::error("Cannot delete category with subcategories"));
+        return HttpResponse::BadRequest().json(JsonResult::<()>::error(
+            "Cannot delete category with subcategories",
+        ));
     }
 
     match dao.delete(category.unwrap().clone()) {
         Ok(_) => HttpResponse::Ok().json(JsonResult::<()>::default()),
-        Err(e) => {
-            HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Failed to delete category: {:?}", e)))
-        }
+        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+            "Failed to delete category: {:?}",
+            e
+        ))),
     }
-}
-
-// 3.5 获取分类统计
-pub async fn handle_get_category_stats(query: web::Query<std::collections::HashMap<String, String>>) -> impl Responder {
-    // 这里简单实现，返回空统计数据
-    // 实际应该根据账单数据计算统计信息
-    let response = CategoryStatsResponse {
-        expense: Vec::new(),
-        income: Vec::new(),
-    };
-    
-    HttpResponse::Ok().json(JsonResult::success(response))
 }

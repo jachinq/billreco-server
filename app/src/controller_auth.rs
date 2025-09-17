@@ -1,11 +1,11 @@
 // 用户相关接口
 #![allow(dead_code, unused_variables)]
 
-use actix_web::{web, HttpRequest, HttpResponse, Responder};
-use serde::{Deserialize, Serialize};
+use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 
-use crate::{middleware::auth::create_jwt, model::User, utils::auth::*, JsonResult};
+use crate::{JsonResult, middleware::auth::create_jwt, model::User, utils::auth::*};
 use lib_sql::{sources::Dao, traits::CommInterface};
 
 // 结构体
@@ -17,6 +17,7 @@ pub struct VerifyTokenRequest();
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+    pub remember: bool,
 }
 
 // 注册请求结构体
@@ -105,7 +106,7 @@ pub async fn handle_login(req: web::Json<LoginRequest>) -> impl Responder {
     }
 
     let user = user.unwrap();
-    
+
     // 验证密码
     if !verify_password(&req.password, &user.password) {
         return HttpResponse::InternalServerError()
@@ -113,7 +114,7 @@ pub async fn handle_login(req: web::Json<LoginRequest>) -> impl Responder {
     }
 
     // 生成 token 并返回用户信息
-    let token = create_jwt(&user.id);
+    let token = create_jwt(&user.id, req.remember);
     let response = LoginResponse {
         user: UserResponse::from(user.clone()),
         token,
@@ -126,8 +127,7 @@ pub async fn handle_login(req: web::Json<LoginRequest>) -> impl Responder {
 pub async fn handle_register(req: web::Json<RegisterRequest>) -> impl Responder {
     // 验证密码一致性
     if req.password != req.confirm_password {
-        return HttpResponse::BadRequest()
-            .json(JsonResult::<()>::error("Passwords do not match"));
+        return HttpResponse::BadRequest().json(JsonResult::<()>::error("Passwords do not match"));
     }
 
     let dao = match Dao::new() {
@@ -148,13 +148,11 @@ pub async fn handle_register(req: web::Json<RegisterRequest>) -> impl Responder 
     };
 
     if users.iter().any(|u| u.username == req.username) {
-        return HttpResponse::Conflict()
-            .json(JsonResult::<()>::error("Username already exists"));
+        return HttpResponse::Conflict().json(JsonResult::<()>::error("Username already exists"));
     }
 
     if users.iter().any(|u| u.email == req.email) {
-        return HttpResponse::Conflict()
-            .json(JsonResult::<()>::error("Email already exists"));
+        return HttpResponse::Conflict().json(JsonResult::<()>::error("Email already exists"));
     }
 
     // 创建新用户
@@ -179,13 +177,13 @@ pub async fn handle_register(req: web::Json<RegisterRequest>) -> impl Responder 
                 user: UserResponse::from(new_user),
                 token,
             };
-            
+
             HttpResponse::Ok().json(JsonResult::success(response))
         }
-        Err(e) => {
-            HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Failed to create user: {:?}", e)))
-        }
+        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+            "Failed to create user: {:?}",
+            e
+        ))),
     }
 }
 
@@ -208,13 +206,12 @@ pub async fn handle_me(user: User) -> impl Responder {
             // 使用从 token 中解析出来的用户 ID
             let user = list.iter().find(|u| u.id == user_id);
             if user.is_none() {
-                return HttpResponse::NotFound()
-                    .json(JsonResult::<()>::error("User not found"));
+                return HttpResponse::NotFound().json(JsonResult::<()>::error("User not found"));
             }
             let user = user.unwrap().clone();
             let user_response = UserResponse::from(user);
             HttpResponse::Ok().json(JsonResult::success(user_response))
-        },
+        }
         Err(e) => HttpResponse::InternalServerError()
             .json(JsonResult::<()>::error(&format!("Database error: {:?}", e))),
     }
@@ -227,13 +224,10 @@ pub async fn handle_logout() -> impl Responder {
 }
 
 // 1.5 刷新 Token
-pub async fn handle_refresh() -> impl Responder {
-    // 简单实现，生成新的 token，实际应验证旧 token 的有效性
-    let new_token = generate_token(1); // 这里简单使用用户 ID 1
-    let response = TokenResponse {
-        token: new_token,
-    };
-    HttpResponse::Ok().json(JsonResult::success(response))
+pub async fn handle_refresh(user: User) -> impl Responder {
+    // 生成新的 token
+    let token = generate_token(user.id);
+    HttpResponse::Ok().json(JsonResult::success(TokenResponse { token }))
 }
 
 // 1.6 验证 Token
@@ -263,12 +257,11 @@ pub async fn handle_verify(req: HttpRequest) -> impl Responder {
 
     // 提取 token
     let token = auth_str.strip_prefix("Bearer ").unwrap();
-    
+
     // 验证 token 格式（应该是 user_id-timestamp 格式）
     let parts: Vec<&str> = token.split('-').collect();
     if parts.len() != 2 {
-        return HttpResponse::Unauthorized()
-            .json(JsonResult::<()>::error("Invalid token format"));
+        return HttpResponse::Unauthorized().json(JsonResult::<()>::error("Invalid token format"));
     }
 
     // 解析用户 ID
@@ -292,9 +285,9 @@ pub async fn handle_verify(req: HttpRequest) -> impl Responder {
     // 检查 token 是否过期（这里设置24小时过期）
     let current_timestamp = Utc::now().timestamp();
     let token_age = current_timestamp - timestamp;
-    if token_age > 24 * 60 * 60 { // 24小时
-        return HttpResponse::Unauthorized()
-            .json(JsonResult::<()>::error("Token expired"));
+    if token_age > 24 * 60 * 60 {
+        // 24小时
+        return HttpResponse::Unauthorized().json(JsonResult::<()>::error("Token expired"));
     }
 
     // 验证用户是否存在
@@ -316,8 +309,7 @@ pub async fn handle_verify(req: HttpRequest) -> impl Responder {
 
     let user = users.iter().find(|u| u.id == user_id);
     if user.is_none() {
-        return HttpResponse::Unauthorized()
-            .json(JsonResult::<()>::error("Invalid user"));
+        return HttpResponse::Unauthorized().json(JsonResult::<()>::error("Invalid user"));
     }
 
     // Token 验证成功，返回原 token（或生成新的 token）
@@ -328,7 +320,10 @@ pub async fn handle_verify(req: HttpRequest) -> impl Responder {
 }
 
 // 1.7 修改密码
-pub async fn handle_change_password(req: web::Json<ChangePasswordRequest>, user: User) -> impl Responder {
+pub async fn handle_change_password(
+    req: web::Json<ChangePasswordRequest>,
+    user: User,
+) -> impl Responder {
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -348,28 +343,26 @@ pub async fn handle_change_password(req: web::Json<ChangePasswordRequest>, user:
 
     let user = users.iter().find(|u| u.id == user.id);
     if user.is_none() {
-        return HttpResponse::NotFound()
-            .json(JsonResult::<()>::error("User not found"));
+        return HttpResponse::NotFound().json(JsonResult::<()>::error("User not found"));
     }
 
     let user = user.unwrap();
-    
+
     // 验证旧密码
     if !verify_password(&req.old_password, &user.password) {
-        return HttpResponse::InternalServerError()
-            .json(JsonResult::<()>::error("旧密码不正确"));
+        return HttpResponse::InternalServerError().json(JsonResult::<()>::error("旧密码不正确"));
     }
 
     // 更新密码
     let mut updated_user = user.clone();
     updated_user.password = hash_password(&req.new_password);
-    
+
     match dao.set(updated_user.clone()) {
         Ok(_) => HttpResponse::Ok().json(JsonResult::<()>::default()),
-        Err(e) => {
-            HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Failed to update password: {:?}", e)))
-        }
+        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+            "Failed to update password: {:?}",
+            e
+        ))),
     }
 }
 

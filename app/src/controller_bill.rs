@@ -1,6 +1,8 @@
 // 账单相关接口
 #![allow(dead_code, unused_variables)]
 
+use std::collections::HashMap;
+
 use actix_web::{HttpResponse, Responder, web};
 use chrono::Utc;
 use lib_log::log;
@@ -8,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     JsonResult,
-    model::{Account, Bill, Category},
+    model::{Account, Bill, Category, User},
 };
 use lib_sql::{
     sources::Dao,
@@ -129,8 +131,8 @@ impl From<Category> for CategoryInfo {
 // 账户余额变动操作枚举
 #[derive(Debug, Clone)]
 pub enum BalanceOperation {
-    Apply,   // 应用账单对账户余额的影响
-    Revert,  // 回滚账单对账户余额的影响
+    Apply,  // 应用账单对账户余额的影响
+    Revert, // 回滚账单对账户余额的影响
 }
 
 // 更新账户余额的公共方法
@@ -141,13 +143,13 @@ fn update_account_balance(
     operation: BalanceOperation,
 ) -> Result<(), String> {
     let now = Utc::now().timestamp() as i32;
-    
+
     // 根据操作类型确定金额的正负
     let amount_factor = match operation {
         BalanceOperation::Apply => 1.0,
         BalanceOperation::Revert => -1.0,
     };
-    
+
     // 获取影响的账户 ID
     let main_account_id = bill.account_id;
     let target_account_id = if bill.bill_type == "transfer" {
@@ -158,33 +160,34 @@ fn update_account_balance(
     } else {
         None
     };
-    
+
     // 验证账户是否存在
     let main_account_exists = accounts.iter().any(|a| a.id == main_account_id);
     if !main_account_exists {
         return Err("Account not found".to_string());
     }
-    
+
     if let Some(target_id) = target_account_id {
         let target_account_exists = accounts.iter().any(|a| a.id == target_id);
         if !target_account_exists {
             return Err("Target account not found".to_string());
         }
     }
-    
+
     // 验证账户余额（仅在应用操作且是支出或转账时检查）
-    if matches!(operation, BalanceOperation::Apply) && 
-       (bill.bill_type == "expense" || bill.bill_type == "transfer") {
+    if matches!(operation, BalanceOperation::Apply)
+        && (bill.bill_type == "expense" || bill.bill_type == "transfer")
+    {
         let main_account = accounts.iter().find(|a| a.id == main_account_id).unwrap();
         if main_account.balance < bill.amount {
             return Err("Insufficient balance".to_string());
         }
     }
-    
+
     // 批量更新账户余额
     for account in accounts.iter_mut() {
         let mut updated = false;
-        
+
         if account.id == main_account_id {
             match bill.bill_type.as_str() {
                 "income" => {
@@ -215,7 +218,7 @@ fn update_account_balance(
             account.updated_at = now;
             updated = true;
         }
-        
+
         // 保存更新的账户
         if updated {
             if let Err(e) = dao.set(account.clone()) {
@@ -223,7 +226,7 @@ fn update_account_balance(
             }
         }
     }
-    
+
     Ok(())
 }
 
@@ -265,8 +268,9 @@ fn build_bill_response(bill: Bill, accounts: &[Account], categories: &[Category]
 }
 
 // 构建搜索条件
-fn build_search(query: &std::collections::HashMap<String, String>) -> Option<Search> {
+fn build_search(query: &std::collections::HashMap<String, String>, user: User) -> Option<Search> {
     let mut search = Search::default();
+    search.matcher.and("user_id", Operator::Eq, user.id);
 
     if let Some(bill_type) = query.get("bill_type") {
         search.matcher.and("bill_type", Operator::Eq, bill_type);
@@ -345,6 +349,7 @@ fn build_search(query: &std::collections::HashMap<String, String>) -> Option<Sea
 // 4.1 获取账单列表（带分页和过滤）
 pub async fn handle_list_bills(
     query: web::Query<std::collections::HashMap<String, String>>,
+    user: User,
 ) -> impl Responder {
     let dao = match Dao::new() {
         Ok(dao) => dao,
@@ -358,7 +363,7 @@ pub async fn handle_list_bills(
     let categories = dao.list_all::<Category>().unwrap_or_default();
 
     // 过滤
-    let search = build_search(&query);
+    let search = build_search(&query, user);
     let mut search = match search {
         Some(search) => search,
         None => return HttpResponse::BadRequest().json(JsonResult::<()>::error("Invalid query")),
@@ -390,7 +395,7 @@ pub async fn handle_list_bills(
 }
 
 // 4.2 获取账单详情
-pub async fn handle_get_bill(path: web::Path<i32>) -> impl Responder {
+pub async fn handle_get_bill(path: web::Path<i32>, user: User) -> impl Responder {
     let bill_id = path.into_inner();
 
     let dao = match Dao::new() {
@@ -409,7 +414,7 @@ pub async fn handle_get_bill(path: web::Path<i32>) -> impl Responder {
         }
     };
 
-    if let Some(bill) = bills.iter().find(|b| b.id == bill_id) {
+    if let Some(bill) = bills.iter().find(|b| b.id == bill_id && b.user_id == user.id) {
         let accounts = dao.list_all::<Account>().unwrap_or_default();
         let categories = dao.list_all::<Category>().unwrap_or_default();
 
@@ -421,7 +426,7 @@ pub async fn handle_get_bill(path: web::Path<i32>) -> impl Responder {
 }
 
 // 4.3 创建账单
-pub async fn handle_create_bill(req: web::Json<CreateBillRequest>) -> impl Responder {
+pub async fn handle_create_bill(req: web::Json<CreateBillRequest>, user: User) -> impl Responder {
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -443,8 +448,8 @@ pub async fn handle_create_bill(req: web::Json<CreateBillRequest>) -> impl Respo
 
     let now = Utc::now().timestamp() as i32;
     let new_bill = Bill {
-        id: 0,      // 数据库会自动生成
-        user_id: 1, // 简单使用用户 ID 1，实际应从认证信息中获取
+        id: 0, // 数据库会自动生成
+        user_id: user.id,
         bill_type: req.bill_type.clone(),
         amount: req.amount,
         category_id: req.category_id,
@@ -457,7 +462,8 @@ pub async fn handle_create_bill(req: web::Json<CreateBillRequest>) -> impl Respo
     };
 
     // 使用公共方法更新账户余额
-    if let Err(e) = update_account_balance(&dao, &new_bill, &mut accounts, BalanceOperation::Apply) {
+    if let Err(e) = update_account_balance(&dao, &new_bill, &mut accounts, BalanceOperation::Apply)
+    {
         return HttpResponse::BadRequest().json(JsonResult::<()>::error(&e));
     }
 
@@ -495,6 +501,7 @@ pub async fn handle_create_bill(req: web::Json<CreateBillRequest>) -> impl Respo
 pub async fn handle_update_bill(
     path: web::Path<i32>,
     req: web::Json<UpdateBillRequest>,
+    user: User,
 ) -> impl Responder {
     let bill_id = path.into_inner();
 
@@ -535,6 +542,7 @@ pub async fn handle_update_bill(
     // 创建更新后的账单
     let mut updated_bill = original_bill.clone();
     updated_bill.updated_at = Utc::now().timestamp() as i32;
+    updated_bill.user_id = user.id;
 
     // 更新字段
     if let Some(bill_type) = &req.bill_type {
@@ -560,23 +568,36 @@ pub async fn handle_update_bill(
     }
 
     // 检查是否有影响账户余额的变更
-    let affects_balance = req.bill_type.is_some() || 
-                         req.amount.is_some() || 
-                         req.account_id.is_some() || 
-                         req.target_account_id.is_some();
+    let affects_balance = req.bill_type.is_some()
+        || req.amount.is_some()
+        || req.account_id.is_some()
+        || req.target_account_id.is_some();
 
     if affects_balance {
         // 先回滚原有账单对账户余额的影响
-        if let Err(e) = update_account_balance(&dao, &original_bill, &mut accounts, BalanceOperation::Revert) {
+        if let Err(e) = update_account_balance(
+            &dao,
+            &original_bill,
+            &mut accounts,
+            BalanceOperation::Revert,
+        ) {
             return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-                "Failed to revert original bill balance: {}", e
+                "Failed to revert original bill balance: {}",
+                e
             )));
         }
 
         // 再应用新账单对账户余额的影响
-        if let Err(e) = update_account_balance(&dao, &updated_bill, &mut accounts, BalanceOperation::Apply) {
+        if let Err(e) =
+            update_account_balance(&dao, &updated_bill, &mut accounts, BalanceOperation::Apply)
+        {
             // 如果应用新账单失败，需要重新应用原有账单的影响来恢复状态
-            let _ = update_account_balance(&dao, &original_bill, &mut accounts, BalanceOperation::Apply);
+            let _ = update_account_balance(
+                &dao,
+                &original_bill,
+                &mut accounts,
+                BalanceOperation::Apply,
+            );
             return HttpResponse::BadRequest().json(JsonResult::<()>::error(&e));
         }
     }
@@ -592,8 +613,18 @@ pub async fn handle_update_bill(
         Err(e) => {
             // 如果更新账单失败，且已经更新了账户余额，需要恢复账户余额
             if affects_balance {
-                let _ = update_account_balance(&dao, &updated_bill, &mut accounts, BalanceOperation::Revert);
-                let _ = update_account_balance(&dao, &original_bill, &mut accounts, BalanceOperation::Apply);
+                let _ = update_account_balance(
+                    &dao,
+                    &updated_bill,
+                    &mut accounts,
+                    BalanceOperation::Revert,
+                );
+                let _ = update_account_balance(
+                    &dao,
+                    &original_bill,
+                    &mut accounts,
+                    BalanceOperation::Apply,
+                );
             }
             HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
                 "Failed to update bill: {:?}",
@@ -604,7 +635,7 @@ pub async fn handle_update_bill(
 }
 
 // 4.5 删除账单
-pub async fn handle_delete_bill(path: web::Path<i32>) -> impl Responder {
+pub async fn handle_delete_bill(path: web::Path<i32>, user: User) -> impl Responder {
     let bill_id = path.into_inner();
 
     let dao = match Dao::new() {
@@ -624,7 +655,7 @@ pub async fn handle_delete_bill(path: web::Path<i32>) -> impl Responder {
         }
     };
 
-    let bill = bills.iter().find(|b| b.id == bill_id);
+    let bill = bills.iter().find(|b| b.id == bill_id && b.user_id == user.id);
     if bill.is_none() {
         return HttpResponse::NotFound().json(JsonResult::<()>::error("Bill not found"));
     }
@@ -644,7 +675,8 @@ pub async fn handle_delete_bill(path: web::Path<i32>) -> impl Responder {
     // 先回滚账单对账户余额的影响
     if let Err(e) = update_account_balance(&dao, &bill, &mut accounts, BalanceOperation::Revert) {
         return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-            "Failed to revert bill balance: {}", e
+            "Failed to revert bill balance: {}",
+            e
         )));
     }
 
@@ -663,7 +695,10 @@ pub async fn handle_delete_bill(path: web::Path<i32>) -> impl Responder {
 }
 
 // 4.6 批量删除账单
-pub async fn handle_batch_delete_bills(req: web::Json<BatchDeleteRequest>) -> impl Responder {
+pub async fn handle_batch_delete_bills(
+    req: web::Json<BatchDeleteRequest>,
+    user: User,
+) -> impl Responder {
     let dao = match Dao::new() {
         Ok(dao) => dao,
         Err(e) => {
@@ -694,16 +729,24 @@ pub async fn handle_batch_delete_bills(req: web::Json<BatchDeleteRequest>) -> im
 
     let mut deleted_count = 0;
     let mut failed_bills = Vec::new();
-    
+
     for bill_id in &req.ids {
-        if let Some(bill) = bills.iter().find(|b| b.id == *bill_id) {
+        if let Some(bill) = bills
+            .iter()
+            .find(|b| b.id == *bill_id && b.user_id == user.id)
+        {
             // 先回滚账单对账户余额的影响
-            if let Err(e) = update_account_balance(&dao, bill, &mut accounts, BalanceOperation::Revert) {
-                log::log_err(&format!("Failed to revert balance for bill {}: {}", bill_id, e));
+            if let Err(e) =
+                update_account_balance(&dao, bill, &mut accounts, BalanceOperation::Revert)
+            {
+                log::log_err(&format!(
+                    "Failed to revert balance for bill {}: {}",
+                    bill_id, e
+                ));
                 failed_bills.push(*bill_id);
                 continue;
             }
-            
+
             // 删除账单
             match dao.delete(bill.clone()) {
                 Ok(_) => {
@@ -711,7 +754,8 @@ pub async fn handle_batch_delete_bills(req: web::Json<BatchDeleteRequest>) -> im
                 }
                 Err(e) => {
                     // 如果删除失败，重新应用账单的影响来恢复状态
-                    let _ = update_account_balance(&dao, bill, &mut accounts, BalanceOperation::Apply);
+                    let _ =
+                        update_account_balance(&dao, bill, &mut accounts, BalanceOperation::Apply);
                     log::log_err(&format!("Failed to delete bill {}: {:?}", bill_id, e));
                     failed_bills.push(*bill_id);
                 }
@@ -736,8 +780,8 @@ pub async fn handle_batch_delete_bills(req: web::Json<BatchDeleteRequest>) -> im
 // 4.7 获取最近账单
 pub async fn handle_recent_bills(
     query: web::Query<std::collections::HashMap<String, String>>,
+    user: User,
 ) -> impl Responder {
-
     let limit = query
         .get("limit")
         .and_then(|l| l.parse::<isize>().ok())
@@ -751,11 +795,11 @@ pub async fn handle_recent_bills(
         }
     };
 
-
     let mut search = Search::default();
     search.start = 0;
     search.limit = limit;
     search.sort.add("date", true);
+    search.matcher.and("user_id", Operator::Eq, user.id);
 
     let bills = match dao.list::<Bill>(&mut search) {
         Ok(bills) => bills,
@@ -778,7 +822,8 @@ pub async fn handle_recent_bills(
 
 // 4.8 搜索账单
 pub async fn handle_search_bills(
-    query: web::Query<std::collections::HashMap<String, String>>,
+    query: web::Query<HashMap<String, String>>,
+    user: User,
 ) -> impl Responder {
     let keyword = match query.get("keyword") {
         Some(k) => k,
@@ -797,7 +842,7 @@ pub async fn handle_search_bills(
     };
 
     // 搜索匹配的账单
-    let search = build_search(&query);
+    let search = build_search(&query, user);
     let mut search = match search {
         Some(search) => search,
         None => {

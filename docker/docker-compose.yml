@@ -1,0 +1,12 @@
+version: '3.6'
+
+services:
+  tomatoclock-server:
+    image: billreco-server
+    ports:
+      - 10022:3000
+    container_name: billreco-server
+    volumes:
+      - ./data:/home/myapp/data
+      - ./conf:/home/myapp/conf
+      - /etc/localtime:/etc/localtime:ro

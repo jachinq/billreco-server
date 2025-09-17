@@ -25,7 +25,7 @@ impl Connect for Connection {}
 impl Dao<Connection> {
     /// 创建dao，使用默认配置文件进行连接，配置文件不能为空，否则报错。默认配置文件路径：./config.toml
     pub fn new() -> Result<Self, Error> {
-        Dao::new_with_path("./config.toml")
+        Dao::new_with_path("./conf/config.toml")
     }
 
     /// 创建dao，使用指定的配置文件进行连接，配置文件不能为空，否则报错。配置文件为 toml 格式
