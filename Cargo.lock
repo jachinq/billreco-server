@@ -334,9 +334,9 @@ dependencies = [
  "actix-cors",
  "actix-files",
  "actix-web",
- "chrono",
  "env_logger",
  "jsonwebtoken",
+ "lib-date",
  "lib-json",
  "lib-log",
  "lib-sql",
@@ -1000,6 +1000,13 @@ name = "language-tags"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4345964bb142484797b161f473a503a434de77149dd8c7427788c6e13379388"
+
+[[package]]
+name = "lib-date"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+]
 
 [[package]]
 name = "lib-json"

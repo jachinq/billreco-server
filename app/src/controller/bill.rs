@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use actix_web::{HttpResponse, Responder, web};
-use chrono::Utc;
+use lib_date::Calendar;
 use lib_log::log;
 use serde::{Deserialize, Serialize};
 
@@ -142,7 +142,7 @@ fn update_account_balance(
     accounts: &mut Vec<Account>,
     operation: BalanceOperation,
 ) -> Result<(), String> {
-    let now = Utc::now().timestamp() as i32;
+    let now = Calendar::now().timestamp() as i32;
 
     // 根据操作类型确定金额的正负
     let amount_factor = match operation {
@@ -256,14 +256,8 @@ fn build_bill_response(bill: Bill, accounts: &[Account], categories: &[Category]
         target_account: target_account.map(|a| AccountInfo::from(a.clone())),
         description: bill.description,
         date: bill.date,
-        created_at: chrono::DateTime::from_timestamp(bill.created_at as i64, 0)
-            .unwrap_or_else(|| Utc::now())
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string(),
-        updated_at: chrono::DateTime::from_timestamp(bill.updated_at as i64, 0)
-            .unwrap_or_else(|| Utc::now())
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string(),
+        created_at: Calendar::from_timestamp(bill.created_at as i64).format_datetime(),
+        updated_at: Calendar::from_timestamp(bill.updated_at as i64).format_datetime(),
     }
 }
 
@@ -446,7 +440,7 @@ pub async fn handle_create_bill(req: web::Json<CreateBillRequest>, user: User) -
         }
     };
 
-    let now = Utc::now().timestamp() as i32;
+    let now = Calendar::now().timestamp() as i32;
     let new_bill = Bill {
         id: 0, // 数据库会自动生成
         user_id: user.id,
@@ -541,7 +535,7 @@ pub async fn handle_update_bill(
 
     // 创建更新后的账单
     let mut updated_bill = original_bill.clone();
-    updated_bill.updated_at = Utc::now().timestamp() as i32;
+    updated_bill.updated_at = Calendar::now().timestamp() as i32;
     updated_bill.user_id = user.id;
 
     // 更新字段

@@ -2,7 +2,7 @@
 #![allow(dead_code, unused_variables)]
 
 use actix_web::{HttpRequest, HttpResponse, Responder, web};
-use chrono::Utc;
+use lib_date::Calendar;
 use serde::{Deserialize, Serialize};
 
 use crate::{JsonResult, middleware::auth::create_jwt, model::User, utils::auth::*};
@@ -72,10 +72,7 @@ impl From<User> for UserResponse {
             username: user.username,
             email: user.email,
             avatar: None,
-            created_at: chrono::DateTime::from_timestamp(user.created_at as i64, 0)
-                .unwrap_or_else(|| Utc::now())
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string(),
+            created_at: Calendar::from_timestamp(user.created_at as i64).format_datetime(),
         }
     }
 }
@@ -161,7 +158,7 @@ pub async fn handle_register(req: web::Json<RegisterRequest>) -> impl Responder 
         username: req.username.clone(),
         password: hash_password(&req.password),
         email: req.email.clone(),
-        created_at: Utc::now().timestamp() as i32,
+        created_at: Calendar::now().timestamp() as i32,
     };
 
     match dao.add(new_user.clone()) {
@@ -283,7 +280,7 @@ pub async fn handle_verify(req: HttpRequest) -> impl Responder {
     };
 
     // 检查 token 是否过期（这里设置24小时过期）
-    let current_timestamp = Utc::now().timestamp();
+    let current_timestamp = Calendar::now().timestamp();
     let token_age = current_timestamp - timestamp;
     if token_age > 24 * 60 * 60 {
         // 24小时

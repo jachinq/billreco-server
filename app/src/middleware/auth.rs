@@ -1,10 +1,10 @@
 use std::future::{Ready, ready};
 
 use actix_web::{Error, FromRequest, HttpRequest, Result, error};
+use lib_date::Calendar;
 
 use crate::model::User;
 
-use chrono::Utc;
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, TokenData, Validation, errors::Error as JwtError,
 };
@@ -19,13 +19,10 @@ pub fn create_jwt(id: &i32, remember: bool) -> String {
     } else {
         3600 // 1h
     };
-    let expiration = Utc::now()
-        .checked_add_signed(chrono::Duration::seconds(expire_sec))
-        .expect("valid timestamp")
-        .timestamp();
+    let expiration = (Calendar::now().timestamp() + expire_sec * 1000) as usize;
 
     let header = Header::new(Algorithm::HS512);
-    let claims = Claims::new(id, expiration as usize);
+    let claims = Claims::new(id, expiration);
 
     let token = jsonwebtoken::encode(&header, &claims, &EncodingKey::from_secret(JWT_SECRET))
         // .map(|s| format!("Bearer {}", s))

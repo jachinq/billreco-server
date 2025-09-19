@@ -2,7 +2,7 @@
 #![allow(dead_code, unused_variables)]
 
 use actix_web::{HttpResponse, Responder, web};
-use chrono::{Datelike, Local, NaiveDate, Utc};
+use lib_date::Calendar;
 use serde::Serialize;
 use std::{collections::HashMap, fmt::Debug};
 
@@ -227,7 +227,7 @@ pub async fn handle_monthly_statistics(
     let year = query
         .get("year")
         .and_then(|y| y.parse::<i32>().ok())
-        .unwrap_or_else(|| Utc::now().year());
+        .unwrap_or_else(|| Calendar::now().year());
 
     let dao = match UserDao::new(user.id) {
         Ok(dao) => dao,
@@ -254,7 +254,7 @@ pub async fn handle_monthly_statistics(
         }
     };
 
-    let month = Local::now().month();
+    let month = Calendar::now().month();
     let mut monthly_data = Vec::new();
     for month in 1..=month {
         let month_str = format!("{}-{:02}", year, month);
@@ -298,22 +298,12 @@ pub async fn handle_trend_statistics(
         .unwrap_or(7);
 
     // 获取当前日期
-    let now = Utc::now();
-    let now = if let Some(end_date) = end_date {
-        match NaiveDate::parse_from_str(end_date, "%Y-%m-%d") {
-            Ok(date) => date,
-            Err(e) => {
-                return HttpResponse::BadRequest().json(JsonResult::<()>::error(&format!(
-                    "Invalid date format, {:?}",
-                    e
-                )));
-            }
-        }
-    } else {
-        NaiveDate::parse_from_str(&now.format("%Y-%m-%d").to_string(), "%Y-%m-%d").unwrap()
+    let now = match end_date {
+        Some(v) => Calendar::from_date(v),
+        None => Calendar::now(),
     };
-    let start_date = now - chrono::Duration::days(days as i64);
-    let start_date = start_date.format("%Y-%m-%d");
+    let start_date = Calendar::now().days_ago_beg(days);
+    let start_date = start_date.format_date();
 
     let dao = match Dao::new() {
         Ok(dao) => dao,
@@ -339,11 +329,11 @@ pub async fn handle_trend_statistics(
     // 生成过去N天的趋势数据
     let mut trend_data = Vec::new();
     for i in (0..days).rev() {
-        let target_date = now - chrono::Duration::days(i as i64);
-        let date_str = target_date.format("%Y-%m-%d").to_string();
+        let target_date = now.days_ago_beg(days);
+        let date_str = target_date.format_date();
 
         // 筛选当天的账单
-        let day_bills: Vec<_> = bills.iter().filter(|b| b.date == date_str).collect();
+        let day_bills: Vec<_> = bills.iter().filter(|b| b.date.starts_with(&date_str)).collect();
 
         let expense: f64 = day_bills
             .iter()
@@ -412,8 +402,6 @@ pub async fn handle_overview_statistics(
     query: web::Query<HashMap<String, String>>,
     user: User,
 ) -> impl Responder {
-    let now = Utc::now();
-
     let bills = match filter_bills_by_date(&query, user) {
         Ok(bills) => bills,
         Err(e) => {
@@ -455,7 +443,7 @@ pub async fn handle_yearly_statistics(
     let year = query
         .get("year")
         .and_then(|y| y.parse::<i32>().ok())
-        .unwrap_or_else(|| Utc::now().year());
+        .unwrap_or_else(|| Calendar::now().year());
 
     let dao = match UserDao::new(user.id) {
         Ok(dao) => dao,

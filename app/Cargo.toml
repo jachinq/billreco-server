@@ -7,6 +7,7 @@ edition = "2024"
 lib-json = { workspace=true }
 lib-sql = { workspace=true }
 lib-log = { workspace=true }
+lib-date = { workspace=true }
 
 actix-web = "4.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -15,7 +16,6 @@ tokio = { version = "1", features = ["full"] }
 actix-files = "0.6"
 actix-cors = "0.7.0"
 env_logger = "0.11.6"
-chrono = { version = "0.4.39", features = ["serde"] }
 md5 = "0.7"
 jsonwebtoken = "9.3.1"
 # walkdir = "2.3"

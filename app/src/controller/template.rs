@@ -2,13 +2,13 @@
 #![allow(dead_code, unused_variables)]
 
 use actix_web::{HttpResponse, Responder, web};
-use chrono::Utc;
+use lib_date::Calendar;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::{
     JsonResult,
-    model::{Template, User, Account, Category},
+    model::{Account, Category, Template, User},
 };
 use lib_sql::{sources::Dao, traits::CommInterface};
 
@@ -103,14 +103,8 @@ impl From<Template> for TemplateResponse {
             account: None,
             target_account_id: template.target_account_id,
             target_account: None,
-            created_at: chrono::DateTime::from_timestamp(template.created_at as i64, 0)
-                .unwrap_or_else(|| Utc::now())
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string(),
-            updated_at: chrono::DateTime::from_timestamp(template.updated_at as i64, 0)
-                .unwrap_or_else(|| Utc::now())
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string(),
+            created_at: Calendar::from_timestamp(template.created_at as i64).format_datetime(),
+            updated_at: Calendar::from_timestamp(template.updated_at as i64).format_datetime(),
         }
     }
 }
@@ -144,8 +138,14 @@ pub async fn handle_list_templates(
     query: web::Query<HashMap<String, String>>,
 ) -> impl Responder {
     let user_id = user.id;
-    let page = query.get("page").and_then(|p| p.parse::<i32>().ok()).unwrap_or(1);
-    let page_size = query.get("pageSize").and_then(|p| p.parse::<i32>().ok()).unwrap_or(20);
+    let page = query
+        .get("page")
+        .and_then(|p| p.parse::<i32>().ok())
+        .unwrap_or(1);
+    let page_size = query
+        .get("pageSize")
+        .and_then(|p| p.parse::<i32>().ok())
+        .unwrap_or(20);
 
     let dao = match Dao::new() {
         Ok(dao) => dao,
@@ -185,8 +185,10 @@ pub async fn handle_list_templates(
     let template_responses = match populate_template_relations(&dao, paginated_templates) {
         Ok(responses) => responses,
         Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Failed to populate relations: {:?}", e)));
+            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+                "Failed to populate relations: {:?}",
+                e
+            )));
         }
     };
 
@@ -230,8 +232,10 @@ pub async fn handle_list_all_templates(user: User) -> impl Responder {
     let template_responses = match populate_template_relations(&dao, user_templates) {
         Ok(responses) => responses,
         Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Failed to populate relations: {:?}", e)));
+            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+                "Failed to populate relations: {:?}",
+                e
+            )));
         }
     };
 
@@ -259,12 +263,16 @@ pub async fn handle_get_template(path: web::Path<i32>, user: User) -> impl Respo
         }
     };
 
-    if let Some(template) = templates.iter().find(|t| t.id == template_id && t.user_id == user_id) {
+    if let Some(template) = templates
+        .iter()
+        .find(|t| t.id == template_id && t.user_id == user_id)
+    {
         let template_responses = match populate_template_relations(&dao, vec![template.clone()]) {
             Ok(responses) => responses,
             Err(e) => {
-                return HttpResponse::InternalServerError()
-                    .json(JsonResult::<()>::error(&format!("Failed to populate relations: {:?}", e)));
+                return HttpResponse::InternalServerError().json(JsonResult::<()>::error(
+                    &format!("Failed to populate relations: {:?}", e),
+                ));
             }
         };
 
@@ -292,8 +300,7 @@ pub async fn handle_create_template(
     }
 
     if !["expense", "income", "transfer"].contains(&req.bill_type.as_str()) {
-        return HttpResponse::BadRequest()
-            .json(JsonResult::<()>::error("Invalid bill type"));
+        return HttpResponse::BadRequest().json(JsonResult::<()>::error("Invalid bill type"));
     }
 
     let dao = match Dao::new() {
@@ -304,12 +311,12 @@ pub async fn handle_create_template(
         }
     };
 
-    let now = Utc::now().timestamp() as i32;
+    let now = Calendar::now().timestamp() as i32;
     let new_template = Template {
         id: 0, // 数据库会自动生成
         user_id,
         name: req.name.clone(),
-        description: req.description.clone(), 
+        description: req.description.clone(),
         bill_type: req.bill_type.clone(),
         amount: req.amount,
         category_id: req.category_id,
@@ -328,10 +335,11 @@ pub async fn handle_create_template(
                 .filter(|t| t.user_id == user_id && t.name == req.name)
                 .max_by_key(|t| t.created_at)
             {
-                let template_responses = match populate_template_relations(&dao, vec![template.clone()]) {
-                    Ok(responses) => responses,
-                    Err(_) => vec![TemplateResponse::from(template.clone())],
-                };
+                let template_responses =
+                    match populate_template_relations(&dao, vec![template.clone()]) {
+                        Ok(responses) => responses,
+                        Err(_) => vec![TemplateResponse::from(template.clone())],
+                    };
 
                 if let Some(response) = template_responses.into_iter().next() {
                     return HttpResponse::Ok().json(JsonResult::success(response));
@@ -374,7 +382,10 @@ pub async fn handle_update_template(
         }
     };
 
-    let mut template = match templates.iter().find(|t| t.id == template_id && t.user_id == user_id) {
+    let mut template = match templates
+        .iter()
+        .find(|t| t.id == template_id && t.user_id == user_id)
+    {
         Some(template) => template.clone(),
         None => {
             return HttpResponse::NotFound().json(JsonResult::<()>::error("Template not found"));
@@ -389,36 +400,35 @@ pub async fn handle_update_template(
         }
         template.name = name.clone();
     }
-    
+
     if let Some(ref description) = req.description {
         template.description = Some(description.clone());
     }
-    
+
     if let Some(ref bill_type) = req.bill_type {
         if !["expense", "income", "transfer"].contains(&bill_type.as_str()) {
-            return HttpResponse::BadRequest()
-                .json(JsonResult::<()>::error("Invalid bill type"));
+            return HttpResponse::BadRequest().json(JsonResult::<()>::error("Invalid bill type"));
         }
         template.bill_type = bill_type.clone();
     }
-    
+
     if let Some(amount) = req.amount {
         template.amount = Some(amount);
     }
-    
+
     if let Some(category_id) = req.category_id {
         template.category_id = Some(category_id);
     }
-    
+
     if let Some(account_id) = req.account_id {
         template.account_id = Some(account_id);
     }
-    
+
     if let Some(target_account_id) = req.target_account_id {
         template.target_account_id = Some(target_account_id);
     }
 
-    template.updated_at = Utc::now().timestamp() as i32;
+    template.updated_at = Calendar::now().timestamp() as i32;
 
     match dao.set(template.clone()) {
         Ok(_) => {
@@ -465,7 +475,10 @@ pub async fn handle_delete_template(path: web::Path<i32>, user: User) -> impl Re
         }
     };
 
-    let template = match templates.iter().find(|t| t.id == template_id && t.user_id == user_id) {
+    let template = match templates
+        .iter()
+        .find(|t| t.id == template_id && t.user_id == user_id)
+    {
         Some(template) => template.clone(),
         None => {
             return HttpResponse::NotFound().json(JsonResult::<()>::error("Template not found"));
@@ -516,8 +529,9 @@ pub async fn handle_batch_delete_templates(
         .collect();
 
     if user_templates.len() != req.ids.len() {
-        return HttpResponse::BadRequest()
-            .json(JsonResult::<()>::error("Some templates not found or not authorized"));
+        return HttpResponse::BadRequest().json(JsonResult::<()>::error(
+            "Some templates not found or not authorized",
+        ));
     }
 
     // 删除模板
@@ -591,8 +605,10 @@ pub async fn handle_search_templates(
     let template_responses = match populate_template_relations(&dao, filtered_templates) {
         Ok(responses) => responses,
         Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Failed to populate relations: {:?}", e)));
+            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+                "Failed to populate relations: {:?}",
+                e
+            )));
         }
     };
 
@@ -613,9 +629,8 @@ pub async fn handle_get_templates_by_type(
         }
     };
 
-    if ![ "expense", "income", "transfer"].contains(&bill_type.as_str()) {
-        return HttpResponse::BadRequest()
-            .json(JsonResult::<()>::error("Invalid bill type"));
+    if !["expense", "income", "transfer"].contains(&bill_type.as_str()) {
+        return HttpResponse::BadRequest().json(JsonResult::<()>::error("Invalid bill type"));
     }
 
     let dao = match Dao::new() {
@@ -643,8 +658,10 @@ pub async fn handle_get_templates_by_type(
     let template_responses = match populate_template_relations(&dao, filtered_templates) {
         Ok(responses) => responses,
         Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Failed to populate relations: {:?}", e)));
+            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
+                "Failed to populate relations: {:?}",
+                e
+            )));
         }
     };
 

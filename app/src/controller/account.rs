@@ -2,7 +2,7 @@
 #![allow(dead_code, unused_variables)]
 
 use actix_web::{HttpResponse, Responder, web};
-use chrono::Utc;
+use lib_date::Calendar;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -66,14 +66,8 @@ impl From<Account> for AccountResponse {
             balance: account.balance,
             color: account.color,
             description: account.description,
-            created_at: chrono::DateTime::from_timestamp(account.created_at as i64, 0)
-                .unwrap_or_else(|| Utc::now())
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string(),
-            updated_at: chrono::DateTime::from_timestamp(account.updated_at as i64, 0)
-                .unwrap_or_else(|| Utc::now())
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string(),
+            created_at: Calendar::from_timestamp(account.created_at as i64).format_datetime(),
+            updated_at: Calendar::from_timestamp(account.updated_at as i64).format_datetime(),
         }
     }
 }
@@ -145,7 +139,7 @@ pub async fn handle_create_account(
         }
     };
 
-    let now = Utc::now().timestamp() as i32;
+    let now = Calendar::now().timestamp() as i32;
     let new_account = Account {
         id: 0, // 数据库会自动生成
         user_id: user.id,
@@ -213,7 +207,7 @@ pub async fn handle_update_account(
     }
 
     let mut updated_account = account.unwrap().clone();
-    updated_account.updated_at = Utc::now().timestamp() as i32;
+    updated_account.updated_at = Calendar::now().timestamp() as i32;
     updated_account.user_id = user.id;
 
     // 更新字段

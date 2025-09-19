@@ -1,5 +1,5 @@
 use crate::model::User;
-use chrono::Utc;
+use lib_date::Calendar;
 
 // 简单的密码加密函数（实际项目中应使用更安全的加密方法）
 pub fn hash_password(password: &str) -> String {
@@ -14,7 +14,7 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 
 // 生成 Token（简单实现，实际项目中应使用 JWT）
 pub fn generate_token(user_id: i32) -> String {
-    format!("{}-{}", user_id, Utc::now().timestamp())
+    format!("{}-{}", user_id, Calendar::now().timestamp())
 }
 
 // 初始化用户
@@ -24,6 +24,6 @@ pub fn init_user() -> User {
         username: "demo".to_string(),
         password: hash_password("demo123"),
         email: "".to_string(),
-        created_at: Utc::now().timestamp() as i32,
+        created_at: Calendar::now().timestamp() as i32,
     }
 }

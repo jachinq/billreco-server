@@ -2,7 +2,7 @@
 #![allow(dead_code, unused_variables)]
 
 use actix_web::{HttpResponse, Responder, web};
-use chrono::Utc;
+use lib_date::model::Calendar;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -72,14 +72,8 @@ impl From<Category> for CategoryResponse {
             color: category.color,
             parent_id: category.parent_id,
             children: Vec::new(), // 需要在查询时填充
-            created_at: chrono::DateTime::from_timestamp(category.created_at as i64, 0)
-                .unwrap_or_else(|| Utc::now())
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string(),
-            updated_at: chrono::DateTime::from_timestamp(category.updated_at as i64, 0)
-                .unwrap_or_else(|| Utc::now())
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string(),
+            created_at: Calendar::from_timestamp(category.created_at as i64).format_datetime(),
+            updated_at: Calendar::from_timestamp(category.updated_at as i64).format_datetime(),
         }
     }
 }
@@ -175,7 +169,7 @@ pub async fn handle_create_category(
         }
     };
 
-    let now = Utc::now().timestamp() as i32;
+    let now = Calendar::now().timestamp() as i32;
     let new_category = Category {
         id: 0, // 数据库会自动生成
         user_id: user.id,
@@ -243,7 +237,7 @@ pub async fn handle_update_category(
     }
 
     let mut updated_category = category.unwrap().clone();
-    updated_category.updated_at = Utc::now().timestamp() as i32;
+    updated_category.updated_at = Calendar::now().timestamp() as i32;
     updated_category.user_id = user.id;
 
     // 更新字段

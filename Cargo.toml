@@ -2,10 +2,11 @@
 # 使用 cargo 最新的解析算法
 resolver = "3"
 
-members = [ "crates/lib-sql", "crates/lib-json" , "app", "crates/lib-log"]
+members = [ "crates/lib-sql", "crates/lib-json" , "app", "crates/lib-log", "crates/lib-date"]
 
 [workspace.dependencies]
 lib-json = { path = "crates/lib-json" }
 lib-sql = { path = "crates/lib-sql" }
 lib-log = { path = "crates/lib-log" }
+lib-date = { path = "crates/lib-date" }
 chrono = "0.4.39"
