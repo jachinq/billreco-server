@@ -79,16 +79,96 @@ impl Calendar {
     }
 
     pub fn months_beg(&self, month: i32) -> Self {
-        todo!()
+        let target_date = if month >= 0 {
+            self.now + Duration::days(month as i64 * 30) // 近似计算
+        } else {
+            // 对于负数月份，需要准确计算
+            let mut year = self.now.year();
+            let mut target_month = self.now.month() as i32 + month;
+
+            while target_month <= 0 {
+                target_month += 12;
+                year -= 1;
+            }
+            while target_month > 12 {
+                target_month -= 12;
+                year += 1;
+            }
+
+            self.now
+                .with_year(year)
+                .unwrap()
+                .with_month(target_month as u32)
+                .unwrap()
+                .with_day(1)
+                .unwrap()
+        };
+
+        let target_date = if month >= 0 {
+            target_date.with_day(1).unwrap()
+        } else {
+            target_date
+        };
+
+        Self::from_datetime(&target_date).days_beg(0)
     }
     pub fn months_end(&self, month: i32) -> Self {
-        todo!()
+        let target_date = if month >= 0 {
+            self.now + Duration::days(month as i64 * 30) // 近似计算
+        } else {
+            // 对于负数月份，需要准确计算
+            let mut year = self.now.year();
+            let mut target_month = self.now.month() as i32 + month;
+
+            while target_month <= 0 {
+                target_month += 12;
+                year -= 1;
+            }
+            while target_month > 12 {
+                target_month -= 12;
+                year += 1;
+            }
+
+            self.now
+                .with_year(year)
+                .unwrap()
+                .with_month(target_month as u32)
+                .unwrap()
+        };
+
+        let target_date = if month >= 0 {
+            let days_in_month = target_date.num_days_in_month() as u32;
+            target_date.with_day(days_in_month).unwrap()
+        } else {
+            let days_in_month = target_date.num_days_in_month() as u32;
+            target_date.with_day(days_in_month).unwrap()
+        };
+
+        Self::from_datetime(&target_date).days_end(0)
     }
     pub fn years_beg(&self, year: i32) -> Self {
-        todo!()
+        let target_year = self.now.year() + year;
+        let target_date = self
+            .now
+            .with_year(target_year)
+            .unwrap()
+            .with_month(1)
+            .unwrap()
+            .with_day(1)
+            .unwrap();
+        Self::from_datetime(&target_date).days_beg(0)
     }
     pub fn years_end(&self, year: i32) -> Self {
-        todo!()
+        let target_year = self.now.year() + year;
+        let target_date = self
+            .now
+            .with_year(target_year)
+            .unwrap()
+            .with_month(12)
+            .unwrap()
+            .with_day(31)
+            .unwrap();
+        Self::from_datetime(&target_date).days_end(0)
     }
 
     pub fn from_timestamp(timestamp: i64) -> Self {
@@ -146,8 +226,8 @@ fn test_now() {
     assert_eq!(now.minute(), local.minute());
 }
 
-#[derive(Debug, Clone)]
-enum DateRange {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DateRange {
     Custom(String, String),
     CurrentWeek,
     CurrentMonth,
@@ -195,17 +275,11 @@ impl DateRange {
             DateRange::PreviousWeek => (
                 format!(
                     "{}",
-                    Calendar::now()
-                        .days_beg(-7)
-                        .week_beg()
-                        .format_datetime()
+                    Calendar::now().days_beg(-7).week_beg().format_datetime()
                 ),
                 format!(
                     "{}",
-                    Calendar::now()
-                        .days_end(-7)
-                        .week_end()
-                        .format_datetime()
+                    Calendar::now().days_end(-7).week_end().format_datetime()
                 ),
             ),
             DateRange::PreviousMonth => (
@@ -218,15 +292,15 @@ impl DateRange {
             ),
             DateRange::Last7Days => (
                 format!("{}", Calendar::now().days_beg(-7).format_datetime()),
-                format!("{}", Calendar::now().days_end(-7).format_datetime()),
+                format!("{}", Calendar::now().days_end(0).format_datetime()),
             ),
             DateRange::Last14Days => (
                 format!("{}", Calendar::now().days_beg(-14).format_datetime()),
-                format!("{}", Calendar::now().days_end(-14).format_datetime()),
+                format!("{}", Calendar::now().days_end(0).format_datetime()),
             ),
             DateRange::Last30Days => (
                 format!("{}", Calendar::now().days_beg(-30).format_datetime()),
-                format!("{}", Calendar::now().days_end(-30).format_datetime()),
+                format!("{}", Calendar::now().days_end(0).format_datetime()),
             ),
             DateRange::Custom(start, end) => (start.to_string(), end.to_string()),
         }
@@ -280,6 +354,30 @@ fn test_date_range() {
         (
             "2024-01-01 00:00:00".to_string(),
             "2024-12-31 23:59:59".to_string()
+        )
+    );
+
+    assert_eq!(
+        DateRange::Last7Days.get_range(),
+        (
+            "2025-09-12 00:00:00".to_string(),
+            "2025-09-19 23:59:59".to_string()
+        )
+    );
+
+    assert_eq!(
+        DateRange::Last14Days.get_range(),
+        (
+            "2025-09-05 00:00:00".to_string(),
+            "2025-09-19 23:59:59".to_string()
+        )
+    );
+
+    assert_eq!(
+        DateRange::Last30Days.get_range(),
+        (
+            "2025-08-20 00:00:00".to_string(),
+            "2025-09-19 23:59:59".to_string()
         )
     );
 

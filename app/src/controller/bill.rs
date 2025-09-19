@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use actix_web::{HttpResponse, Responder, web};
-use lib_date::Calendar;
+use lib_date::{Calendar, DateRange};
 use lib_log::log;
 use serde::{Deserialize, Serialize};
 
@@ -318,7 +318,27 @@ fn build_search(query: &std::collections::HashMap<String, String>, user: &User) 
     }
 
     if let Some(date_range) = query.get("date_range") {
-
+        let date_range = DateRange::from(date_range.as_str());
+        if date_range == DateRange::Custom(String::new(), String::new()) {
+            let start_date = query.get("startDate");
+            let end_date = query.get("endDate");
+            if start_date.is_some() {
+                search
+                    .matcher
+                    .and("date", Operator::Ge, format!("'{}'",  start_date.unwrap()));
+            }
+            if end_date.is_some() {
+                search.matcher.and("date", Operator::Le, format!("'{}'", end_date.unwrap()));
+            }
+        } else {
+            let range = date_range.get_range();
+            search
+                .matcher
+                .and("date", Operator::Ge, format!("'{}'", range.0));
+            search
+                .matcher
+                .and("date", Operator::Le, format!("'{}'", range.1));
+        }
     }
 
     // 分页
