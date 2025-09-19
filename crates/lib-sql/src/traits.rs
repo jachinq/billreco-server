@@ -8,6 +8,7 @@ pub enum Error {
     ParseError,
     SqlError(String),
     ConfigError(String),
+    ArgError(String),
 }
 
 /// 为每个表对应的结构体实现该 trait

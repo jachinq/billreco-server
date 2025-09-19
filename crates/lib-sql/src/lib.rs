@@ -6,3 +6,5 @@ pub mod interface;
 pub mod sources;
 pub mod traits;
 pub mod utils;
+
+pub use sqlite::Connection as SqliteConnection;

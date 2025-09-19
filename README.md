@@ -7,6 +7,23 @@
 
 ## 构建
 
+编译命令
+
 ```
 cargo build --release --target x86_64-unknown-linux-musl
+```
+
+在 `target/x86_64-unknown-linux-musl/release` 下找到生成可执行文件。
+
+将可执行文件 copy 到 docker 路径下，然后构建 docker 镜像
+
+```
+cd docker
+docker build -t billreco .
+```
+
+将根路径下 `conf/config.toml` 复制到 `docker/conf` 下，运行镜像
+
+```
+docker compose up -d
 ```

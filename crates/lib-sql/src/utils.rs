@@ -332,6 +332,10 @@ impl Default for Search {
 }
 
 impl Search {
+    pub fn new() -> Self {
+        Default::default()
+    }
+    
     /// 判断是否提供了分页条件
     pub fn is_seach_total(&self) -> bool {
         self.start > -1 && self.limit > -1

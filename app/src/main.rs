@@ -9,22 +9,17 @@ use lib_log::log;
 use serde::{Deserialize, Serialize};
 use std::io;
 
-mod controller_account;
-mod controller_auth;
-mod controller_bill;
-mod controller_category;
-mod controller_statistics;
-mod controller_template;
+mod controller;
 mod middleware;
 mod model;
 mod utils;
 
-use controller_account::*;
-use controller_auth::*;
-use controller_bill::*;
-use controller_category::*;
-use controller_statistics::*;
-use controller_template::*;
+use controller::account::*;
+use controller::auth::*;
+use controller::bill::*;
+use controller::category::*;
+use controller::statistics::*;
+use controller::template::*;
 use model::*;
 
 // 应用状态
