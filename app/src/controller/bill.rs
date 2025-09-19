@@ -317,6 +317,10 @@ fn build_search(query: &std::collections::HashMap<String, String>, user: &User) 
         }
     }
 
+    if let Some(date_range) = query.get("date_range") {
+
+    }
+
     // 分页
     let page = query
         .get("page")
@@ -445,7 +449,7 @@ pub async fn handle_create_bill(req: web::Json<CreateBillRequest>, user: User) -
     }
 
     let now = Calendar::now().timestamp() as i32;
-    let date = Calendar::from_datetime(&req.date).format_datetime();
+    let date = Calendar::from_datetime_str(&req.date).format_datetime();
     let new_bill = Bill {
         id: 0, // 数据库会自动生成
         user_id: user.id,
@@ -572,7 +576,7 @@ pub async fn handle_update_bill(
                 date
             )));
         }
-        updated_bill.date = Calendar::from_datetime(&date).format_datetime();
+        updated_bill.date = Calendar::from_datetime_str(&date).format_datetime();
     }
 
     // 检查是否有影响账户余额的变更

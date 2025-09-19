@@ -299,10 +299,10 @@ pub async fn handle_trend_statistics(
 
     // 获取当前日期
     let now = match end_date {
-        Some(v) => Calendar::from_date(v),
+        Some(v) => Calendar::from_datetime_str(v),
         None => Calendar::now(),
     };
-    let start_date = Calendar::now().days_ago_beg(days);
+    let start_date = Calendar::now().days_beg(-days);
     let start_date = start_date.format_date();
 
     let dao = match Dao::new() {
@@ -329,7 +329,7 @@ pub async fn handle_trend_statistics(
     // 生成过去N天的趋势数据
     let mut trend_data = Vec::new();
     for i in (0..days).rev() {
-        let target_date = now.days_ago_beg(days);
+        let target_date = now.days_beg(days);
         let date_str = target_date.format_date();
 
         // 筛选当天的账单
