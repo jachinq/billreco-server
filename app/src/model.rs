@@ -1,28 +1,39 @@
 use lib_json::types::Type;
-use lib_sql::{sources::Dao, traits::{CommInterface, Table}, utils::{Operator, Search}};
+use lib_sql::{
+    sources::Dao,
+    traits::{CommInterface, Table},
+    utils::{Operator, Search}, SqliteConnection,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::utils::auth::init_user;
 
+pub fn init() -> Result<(), lib_sql::traits::Error> {
+    let dao = Dao::new()?;
+    init_table(&dao)?;
+    init_data(&dao)?;
+    Ok(())
+}
 
 // 定义 init_table 函数，用于初始化数据库表
-pub fn init_table() -> Result<(), lib_sql::traits::Error> {
-    init_table_user()?;
-    init_table_account()?;
-    init_table_category()?;
-    init_table_bill()?;
-    init_table_template()?;
+fn init_table(dao: &Dao<SqliteConnection>) -> Result<(), lib_sql::traits::Error> {
+    dao.create_table(&init_table_user())?;
+    dao.create_table(&init_table_account())?;
+    dao.create_table(&init_table_category())?;
+    dao.create_table(&init_table_bill())?;
+    dao.create_table(&init_table_template())?;
     Ok(())
 }
 
 // 定义 init_data 函数，用于初始化默认的用户
-pub fn init_data() -> Result<(), lib_sql::traits::Error> {
-
-    let dao = Dao::new()?;
-
+fn init_data(dao: &Dao<SqliteConnection>) -> Result<(), lib_sql::traits::Error> {
     let user = init_user();
     let mut search = Search::default();
-    search.matcher.and("username", Operator::Eq, Type::String(user.username.to_string()));
+    search.matcher.and(
+        "username",
+        Operator::Eq,
+        Type::String(user.username.to_string()),
+    );
     let users = dao.list::<User>(&mut search)?;
     if users.len() > 0 {
         return Ok(());
@@ -86,16 +97,15 @@ impl Table for User {
 }
 
 // 创建用户表
-fn init_table_user() -> Result<(), lib_sql::traits::Error> {
-    let dao = Dao::new()?;
-    let sql = r#"CREATE TABLE IF NOT EXISTS users (
+fn init_table_user() -> String {
+    r#"CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT NOT NULL,
             password TEXT NOT NULL,
             email TEXT NOT NULL,
             created_at INTEGER NOT NULL
-        )"#;
-    dao.create_table(sql)
+        )"#
+    .to_string()
 }
 
 // 定义 Account 结构体
@@ -123,7 +133,17 @@ impl Table for Account {
     }
 
     fn columns() -> Vec<&'static str> {
-        vec!["id", "user_id", "name", "account_type", "balance", "color", "description", "created_at", "updated_at"]
+        vec![
+            "id",
+            "user_id",
+            "name",
+            "account_type",
+            "balance",
+            "color",
+            "description",
+            "created_at",
+            "updated_at",
+        ]
     }
 
     fn id_value(&self) -> String {
@@ -164,9 +184,8 @@ impl Table for Account {
 }
 
 // 创建账户表
-fn init_table_account() -> Result<(), lib_sql::traits::Error> {
-    let dao = Dao::new()?;
-    let sql = r#"CREATE TABLE IF NOT EXISTS accounts (
+fn init_table_account() -> String {
+    r#"CREATE TABLE IF NOT EXISTS accounts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
             name TEXT NOT NULL,
@@ -176,8 +195,8 @@ fn init_table_account() -> Result<(), lib_sql::traits::Error> {
             description TEXT NOT NULL DEFAULT '',
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
-        )"#;
-    dao.create_table(sql)
+        )"#
+    .to_string()
 }
 
 // 定义 Category 结构体
@@ -205,7 +224,17 @@ impl Table for Category {
     }
 
     fn columns() -> Vec<&'static str> {
-        vec!["id", "user_id", "name", "category_type", "icon", "color", "parent_id", "created_at", "updated_at"]
+        vec![
+            "id",
+            "user_id",
+            "name",
+            "category_type",
+            "icon",
+            "color",
+            "parent_id",
+            "created_at",
+            "updated_at",
+        ]
     }
 
     fn id_value(&self) -> String {
@@ -248,9 +277,8 @@ impl Table for Category {
 }
 
 // 创建分类表
-fn init_table_category() -> Result<(), lib_sql::traits::Error> {
-    let dao = Dao::new()?;
-    let sql = r#"CREATE TABLE IF NOT EXISTS categories (
+fn init_table_category() -> String {
+    r#"CREATE TABLE IF NOT EXISTS categories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
             name TEXT NOT NULL,
@@ -260,8 +288,8 @@ fn init_table_category() -> Result<(), lib_sql::traits::Error> {
             parent_id INTEGER,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
-        )"#;
-    dao.create_table(sql)
+        )"#
+    .to_string()
 }
 
 // 定义 Bill 结构体
@@ -289,9 +317,21 @@ impl Table for Bill {
     fn id_auto_increase() -> bool {
         true
     }
-    
+
     fn columns() -> Vec<&'static str> {
-        vec!["id", "user_id", "bill_type", "amount", "category_id", "account_id", "target_account_id", "description", "date", "created_at", "updated_at"]
+        vec![
+            "id",
+            "user_id",
+            "bill_type",
+            "amount",
+            "category_id",
+            "account_id",
+            "target_account_id",
+            "description",
+            "date",
+            "created_at",
+            "updated_at",
+        ]
     }
 
     fn id_value(&self) -> String {
@@ -340,9 +380,8 @@ impl Table for Bill {
 }
 
 // 创建账单表
-fn init_table_bill() -> Result<(), lib_sql::traits::Error> {
-    let dao = Dao::new()?;
-    let sql = r#"CREATE TABLE IF NOT EXISTS bills (
+fn init_table_bill() -> String {
+    r#"CREATE TABLE IF NOT EXISTS bills (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
             bill_type TEXT NOT NULL,
@@ -354,8 +393,8 @@ fn init_table_bill() -> Result<(), lib_sql::traits::Error> {
             date TEXT NOT NULL,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
-        )"#;
-    dao.create_table(sql)
+        )"#
+    .to_string()
 }
 
 // 定义 Template 结构体
@@ -383,9 +422,21 @@ impl Table for Template {
     fn id_auto_increase() -> bool {
         true
     }
-    
+
     fn columns() -> Vec<&'static str> {
-        vec!["id", "user_id", "name", "description", "bill_type", "amount", "category_id", "account_id", "target_account_id", "created_at", "updated_at"]
+        vec![
+            "id",
+            "user_id",
+            "name",
+            "description",
+            "bill_type",
+            "amount",
+            "category_id",
+            "account_id",
+            "target_account_id",
+            "created_at",
+            "updated_at",
+        ]
     }
 
     fn id_value(&self) -> String {
@@ -440,9 +491,8 @@ impl Table for Template {
 }
 
 // 创建模板表
-fn init_table_template() -> Result<(), lib_sql::traits::Error> {
-    let dao = Dao::new()?;
-    let sql = r#"CREATE TABLE IF NOT EXISTS templates (
+fn init_table_template() -> String {
+    r#"CREATE TABLE IF NOT EXISTS templates (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
             name TEXT NOT NULL,
@@ -454,6 +504,6 @@ fn init_table_template() -> Result<(), lib_sql::traits::Error> {
             target_account_id INTEGER,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
-        )"#;
-    dao.create_table(sql)
+        )"#
+    .to_string()
 }

@@ -34,14 +34,10 @@ async fn main() -> io::Result<()> {
     }
     env_logger::init_from_env(Env::default().default_filter_or("info"));
 
-    // 初始化数据库表
-    if let Err(e) = init_table() {
-        log::log_err(&format!("init_table error: {:?}", e));
-        return Err(io::Error::new(io::ErrorKind::Other, "init_table error"));
-    };
-    if let Err(e) = init_data() {
-        log::log_err(&format!("init_table error: {:?}", e));
-        return Err(io::Error::new(io::ErrorKind::Other, "init_table error"));
+    // 初始化数据库
+    if let Err(e) = init() {
+        log::log_err(&format!("init database error: {:?}", e));
+        return Err(io::Error::new(io::ErrorKind::Other, "init database error"));
     };
 
     let ip = "0.0.0.0";
