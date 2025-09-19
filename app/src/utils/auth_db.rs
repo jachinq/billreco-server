@@ -43,4 +43,14 @@ impl UserDao {
         search.matcher.and(user_key, Operator::Eq, self.user_id);
         self.dao.list(search)
     }
+
+    pub fn add<T: Table>(&self, item: T) -> Result<usize, Error> {
+        self.dao.add(item)
+    }
+    pub fn set<T: Table>(&self, item: T) -> Result<usize, Error> {
+        self.dao.set(item)
+    }
+    pub fn delete<T: Table>(&self, item: T) -> Result<usize, Error> {
+        self.dao.delete(item)
+    }
 }

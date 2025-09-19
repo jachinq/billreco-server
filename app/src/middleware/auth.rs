@@ -63,7 +63,7 @@ impl FromRequest for User {
     type Future = Ready<Result<Self, Self::Error>>;
 
     fn from_request(req: &HttpRequest, _payload: &mut actix_web::dev::Payload) -> Self::Future {
-        println!("get UserData from request");
+        // println!("get UserData from request");
         ready({
             let auth = req.headers().get("Authorization");
             if let Some(val) = auth {

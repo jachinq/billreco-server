@@ -60,12 +60,22 @@ impl Calendar {
         }
     }
 
+    /// 从字符串中获取时间，兼容两种格式：YYYY-MM-DD HH:MM:SS 和 YYYY-MM-DD
     pub fn from_date(date: &str) -> Self {
-        Self::from_timestamp(date_to_timestamp(date))
+        if date.contains(" ") {
+            Self::from_timestamp(datetime_to_timestamp(date))
+        } else {
+            Self::from_timestamp(date_to_timestamp(date))
+        }
     }
     
+    /// 从字符串中获取时间，兼容两种格式：YYYY-MM-DD HH:MM:SS 和 YYYY-MM-DD
     pub fn from_datetime(datetime: &str) -> Self {
-        Self::from_timestamp(datetime_to_timestamp(datetime))
+        if datetime.contains(" ") {
+            Self::from_timestamp(datetime_to_timestamp(datetime))
+        } else {
+            Self::from_timestamp(date_to_timestamp(datetime))
+        }
     }
 
     pub fn format_datetime(&self) -> String {
