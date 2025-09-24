@@ -209,6 +209,7 @@ pub struct Category {
     pub icon: String,
     pub color: String,
     pub parent_id: Option<i32>,
+    pub sort: i32,
     pub created_at: i32,
     pub updated_at: i32,
 }
@@ -232,6 +233,7 @@ impl Table for Category {
             "icon",
             "color",
             "parent_id",
+            "sort",
             "created_at",
             "updated_at",
         ]
@@ -254,6 +256,7 @@ impl Table for Category {
         category.icon = v.get_str("icon").unwrap_or("").to_string();
         category.color = v.get_str("color").unwrap_or("").to_string();
         category.parent_id = v.get_i32("parent_id");
+        category.sort = v.get_i32("sort").unwrap_or(0);
         category.created_at = v.get_i32("created_at").unwrap_or(0);
         category.updated_at = v.get_i32("updated_at").unwrap_or(0);
         Ok(category)
@@ -270,6 +273,7 @@ impl Table for Category {
         if let Some(parent_id) = self.parent_id {
             obj.set_i32("parent_id", parent_id);
         }
+        obj.set_i32("sort", self.sort);
         obj.set_i32("created_at", self.created_at);
         obj.set_i32("updated_at", self.updated_at);
         Ok(obj)
@@ -286,6 +290,7 @@ fn init_table_category() -> String {
             icon TEXT NOT NULL DEFAULT '',
             color TEXT NOT NULL DEFAULT '#FF5722',
             parent_id INTEGER,
+            sort INTEGER,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
         )"#

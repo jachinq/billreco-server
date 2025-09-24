@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     JsonResult,
     model::{Category, User},
+    utils::auth_db::UserDao,
 };
 use lib_sql::{sources::Dao, traits::CommInterface};
 
@@ -19,6 +20,7 @@ pub struct CreateCategoryRequest {
     pub icon: String,
     pub color: String,
     pub parent_id: Option<i32>,
+    pub sort: i32,
 }
 
 // 更新分类请求结构体
@@ -122,7 +124,7 @@ pub async fn handle_list_categories(
     query: web::Query<std::collections::HashMap<String, String>>,
     user: User,
 ) -> impl Responder {
-    let dao = match Dao::new() {
+    let dao = match UserDao::new(user.id) {
         Ok(dao) => dao,
         Err(e) => {
             return HttpResponse::InternalServerError()
@@ -130,7 +132,7 @@ pub async fn handle_list_categories(
         }
     };
 
-    let categories = match dao.list_all::<Category>() {
+    let categories = match dao.all::<Category>() {
         Ok(categories) => categories,
         Err(e) => {
             return HttpResponse::InternalServerError()
@@ -138,10 +140,14 @@ pub async fn handle_list_categories(
         }
     };
 
-    let categories = categories
+    let mut categories = categories
         .iter()
         .filter(|c| c.user_id == user.id)
         .collect::<Vec<_>>();
+
+    // 排序
+    categories.sort_by_key(|c| c.sort);
+
     // 过滤类型
     let categories = if let Some(category_type) = query.get("type") {
         categories
@@ -178,6 +184,7 @@ pub async fn handle_create_category(
         icon: req.icon.clone(),
         color: req.color.clone(),
         parent_id: req.parent_id,
+        sort: req.sort,
         created_at: now,
         updated_at: now,
     };
@@ -290,7 +297,9 @@ pub async fn handle_delete_category(path: web::Path<i32>, user: User) -> impl Re
         }
     };
 
-    let category = categories.iter().find(|c| c.id == category_id && c.user_id == user.id);
+    let category = categories
+        .iter()
+        .find(|c| c.id == category_id && c.user_id == user.id);
     if category.is_none() {
         return HttpResponse::NotFound().json(JsonResult::<()>::error("Category not found"));
     }
