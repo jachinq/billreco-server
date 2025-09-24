@@ -7,10 +7,7 @@ use serde::Serialize;
 use std::{collections::HashMap, fmt::Debug};
 
 use crate::{
-    JsonResult,
-    controller::category::build_category_tree,
-    model::{Bill, Category, User},
-    utils::auth_db::UserDao,
+    controller::{bill::{build_bill_response, BillResponse}, category::build_category_tree}, model::{Account, Bill, Category, User}, utils::auth_db::UserDao, JsonResult
 };
 use lib_sql::{
     sources::Dao,
@@ -37,6 +34,7 @@ pub struct CategoryStat {
     pub amount: f64,
     pub percentage: String,
     pub color: String,
+    pub bills: Vec<BillResponse>,
 }
 
 // 月度统计
@@ -111,6 +109,7 @@ fn filter_bills_by_date(
 fn calculate_first_category_stats(
     bills: &[Bill],
     categories: &[Category],
+    accounts: &[Account],
     bill_type: &str,
 ) -> Vec<CategoryStat> {
     let filtered_bills: Vec<&Bill> = bills
@@ -131,24 +130,28 @@ fn calculate_first_category_stats(
         .map(|c| (c.id, c))
         .collect::<HashMap<_, _>>();
 
-    let mut category_amounts: HashMap<i32, f64> = HashMap::new();
+    let mut category_bills_map: HashMap<i32, Vec<Bill>> = HashMap::new();
     for bill in filtered_bills {
         if let Some(category_id) = bill.category_id {
             if let Some(category) = categories_map.get(&category_id) {
-                if category.parent_id.is_some() {
-                    let parent_id = category.parent_id.unwrap();
-                    *category_amounts.entry(parent_id).or_insert(0.0) += bill.amount;
+                let id = if let Some(parent_id) = category.parent_id {
+                    parent_id
                 } else {
-                    *category_amounts.entry(category_id).or_insert(0.0) += bill.amount;
-                }
+                    category_id
+                };
+                category_bills_map
+                    .entry(id)
+                    .or_insert_with(Vec::new)
+                    .push(bill.clone());
             }
         }
     }
 
     // 组装最后返回的数据
-    let mut stats: Vec<CategoryStat> = category_amounts
+    let mut stats: Vec<CategoryStat> = category_bills_map
         .into_iter()
-        .filter_map(|(category_id, amount)| {
+        .filter_map(|(category_id, bills)| {
+            let amount = bills.iter().map(|b| b.amount).sum();
             categories_tree
                 .iter()
                 .find(|c| c.id == category_id)
@@ -158,6 +161,7 @@ fn calculate_first_category_stats(
                     amount,
                     percentage: format!("{:.2}%", (amount / total_amount) * 100.0),
                     color: category.color.clone(),
+                    bills: bills.into_iter().map(|b| build_bill_response(b, accounts, categories)).collect(),
                 })
         })
         .collect();
@@ -170,6 +174,7 @@ fn calculate_first_category_stats(
 fn calculate_second_category_stats(
     bills: &[Bill],
     categories: &[Category],
+    accounts: &[Account],
     bill_type: &str,
 ) -> Vec<CategoryStat> {
     let filtered_bills: Vec<&Bill> = bills
@@ -189,19 +194,23 @@ fn calculate_second_category_stats(
         .map(|c| (c.id, c))
         .collect::<HashMap<_, _>>();
 
-    let mut category_amounts: HashMap<i32, f64> = HashMap::new();
+    let mut category_bills_map: HashMap<i32, Vec<Bill>> = HashMap::new();
     for bill in filtered_bills {
         if let Some(category_id) = bill.category_id {
             if let Some(category) = categories_map.get(&category_id) {
-                *category_amounts.entry(category_id).or_insert(0.0) += bill.amount;
+                category_bills_map
+                    .entry(category_id)
+                    .or_insert_with(Vec::new)
+                    .push(bill.clone());
             }
         }
     }
 
     // 组装最后返回的数据
-    let mut stats: Vec<CategoryStat> = category_amounts
+    let mut stats: Vec<CategoryStat> = category_bills_map
         .into_iter()
-        .filter_map(|(category_id, amount)| {
+        .filter_map(|(category_id, bills)| {
+            let amount = bills.iter().map(|b| b.amount).sum();
             categories
                 .iter()
                 .find(|c| c.id == category_id && c.parent_id.unwrap_or(0) != 0)
@@ -211,6 +220,7 @@ fn calculate_second_category_stats(
                     amount,
                     percentage: format!("{:.2}%", (amount / total_amount) * 100.0),
                     color: category.color.clone(),
+                    bills: bills.into_iter().map(|b| build_bill_response(b, accounts, categories)).collect(),
                 })
         })
         .collect();
@@ -302,8 +312,8 @@ pub async fn handle_trend_statistics(
         Some(v) => Calendar::from_datetime_str(v),
         None => Calendar::now(),
     };
-    let start_date = Calendar::now().days_beg(-days);
-    let start_date = start_date.format_date();
+    let start_date = Calendar::now().days_beg(-days).format_date();
+    let end_date = now.days_end(0).format_date();
 
     let dao = match Dao::new() {
         Ok(dao) => dao,
@@ -318,6 +328,9 @@ pub async fn handle_trend_statistics(
     search
         .matcher
         .and("date", Operator::Ge, format!("'{}'", start_date));
+    search
+        .matcher
+        .and("date", Operator::Le, format!("'{}'", end_date));
     let bills = match dao.list::<Bill>(&mut search) {
         Ok(bills) => bills,
         Err(e) => {
@@ -329,11 +342,11 @@ pub async fn handle_trend_statistics(
     // 生成过去N天的趋势数据
     let mut trend_data = Vec::new();
     for i in (0..days).rev() {
-        let target_date = now.days_beg(days);
-        let date_str = target_date.format_date();
+        let target_date = now.days_beg(-i);
+        let date = target_date.format_date();
 
         // 筛选当天的账单
-        let day_bills: Vec<_> = bills.iter().filter(|b| b.date.starts_with(&date_str)).collect();
+        let day_bills: Vec<_> = bills.iter().filter(|b| b.date.starts_with(&date)).collect();
 
         let expense: f64 = day_bills
             .iter()
@@ -348,7 +361,7 @@ pub async fn handle_trend_statistics(
             .sum();
 
         trend_data.push(DailyStat {
-            date: date_str,
+            date,
             expense,
             income,
         });
@@ -388,11 +401,12 @@ pub async fn handle_category_statistics(
                 .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
         }
     };
+    let accounts = dao.all::<Account>().unwrap_or_default();
 
     let category_stats = if let Some(_first) = query.get("first") {
-        calculate_first_category_stats(&bills, &categories, category_type)
+        calculate_first_category_stats(&bills, &categories, &accounts, category_type)
     } else {
-        calculate_second_category_stats(&bills, &categories, category_type)
+        calculate_second_category_stats(&bills, &categories, &accounts, category_type)
     };
     HttpResponse::Ok().json(JsonResult::success(category_stats))
 }
@@ -510,8 +524,9 @@ pub async fn handle_yearly_statistics(
         });
     }
 
+    let accounts = dao.all::<Account>().unwrap_or_default();
     // 分类统计
-    let top_categories = calculate_first_category_stats(&year_bills, &categories, "expense");
+    let top_categories = calculate_first_category_stats(&year_bills, &categories, &accounts, "expense");
 
     let response = YearlyResponse {
         total_expense,

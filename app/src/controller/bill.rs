@@ -171,15 +171,16 @@ fn update_account_balance(
         }
     }
 
+    // 允许透支账户
     // 验证账户余额（仅在应用操作且是支出或转账时检查）
-    if matches!(operation, BalanceOperation::Apply)
-        && (bill.bill_type == "expense" || bill.bill_type == "transfer")
-    {
-        let main_account = accounts.iter().find(|a| a.id == main_account_id).unwrap();
-        if main_account.balance < bill.amount {
-            return Err("Insufficient balance".to_string());
-        }
-    }
+    // if matches!(operation, BalanceOperation::Apply)
+    //     && (bill.bill_type == "expense" || bill.bill_type == "transfer")
+    // {
+    //     let main_account = accounts.iter().find(|a| a.id == main_account_id).unwrap();
+    //     if main_account.balance < bill.amount {
+    //         return Err("Insufficient balance".to_string());
+    //     }
+    // }
 
     // 批量更新账户余额
     for account in accounts.iter_mut() {
@@ -228,7 +229,7 @@ fn update_account_balance(
 }
 
 // 构建完整的账单响应（包含关联数据）
-fn build_bill_response(bill: Bill, accounts: &[Account], categories: &[Category]) -> BillResponse {
+pub fn build_bill_response(bill: Bill, accounts: &[Account], categories: &[Category]) -> BillResponse {
     let account = accounts.iter().find(|a| a.id == bill.account_id);
     let category = if let Some(category_id) = bill.category_id {
         categories.iter().find(|c| c.id == category_id)
@@ -319,18 +320,7 @@ fn build_search(query: &std::collections::HashMap<String, String>, user: &User) 
 
     if let Some(date_range) = query.get("date_range") {
         let date_range = DateRange::from(date_range.as_str());
-        if date_range == DateRange::Custom(String::new(), String::new()) {
-            let start_date = query.get("startDate");
-            let end_date = query.get("endDate");
-            if start_date.is_some() {
-                search
-                    .matcher
-                    .and("date", Operator::Ge, format!("'{}'",  start_date.unwrap()));
-            }
-            if end_date.is_some() {
-                search.matcher.and("date", Operator::Le, format!("'{}'", end_date.unwrap()));
-            }
-        } else {
+        if date_range != DateRange::Custom(String::new(), String::new()) {
             let range = date_range.get_range();
             search
                 .matcher
@@ -339,6 +329,18 @@ fn build_search(query: &std::collections::HashMap<String, String>, user: &User) 
                 .matcher
                 .and("date", Operator::Le, format!("'{}'", range.1));
         }
+    }
+    let start_date = query.get("startDate");
+    let end_date = query.get("endDate");
+    if start_date.is_some() {
+        search
+            .matcher
+            .and("date", Operator::Ge, format!("'{}'", start_date.unwrap()));
+    }
+    if end_date.is_some() {
+        search
+            .matcher
+            .and("date", Operator::Le, format!("'{}'", end_date.unwrap()));
     }
 
     // 分页
@@ -379,7 +381,7 @@ pub async fn handle_list_bills(
     let search = build_search(&query, &user);
     let mut search = match search {
         Some(search) => search,
-        None => return HttpResponse::BadRequest().json(JsonResult::<()>::error("Invalid query")),
+        None => return HttpResponse::Ok().json(JsonResult::<()>::error("Invalid query")),
     };
 
     // 获取所有数据
@@ -487,7 +489,7 @@ pub async fn handle_create_bill(req: web::Json<CreateBillRequest>, user: User) -
     // 使用公共方法更新账户余额
     if let Err(e) = update_account_balance(&dao, &new_bill, &mut accounts, BalanceOperation::Apply)
     {
-        return HttpResponse::BadRequest().json(JsonResult::<()>::error(&e));
+        return HttpResponse::Ok().json(JsonResult::<()>::error(&e));
     }
 
     // 在事务中执行：先创建账单
@@ -630,7 +632,7 @@ pub async fn handle_update_bill(
                 &mut accounts,
                 BalanceOperation::Apply,
             );
-            return HttpResponse::BadRequest().json(JsonResult::<()>::error(&e));
+            return HttpResponse::Ok().json(JsonResult::<()>::error(&e));
         }
     }
 
@@ -859,14 +861,6 @@ pub async fn handle_search_bills(
     query: web::Query<HashMap<String, String>>,
     user: User,
 ) -> impl Responder {
-    let keyword = match query.get("keyword") {
-        Some(k) => k,
-        None => {
-            return HttpResponse::BadRequest()
-                .json(JsonResult::<()>::error("Missing keyword parameter"));
-        }
-    };
-
     let dao = match UserDao::new(user.id) {
         Ok(dao) => dao,
         Err(e) => {
