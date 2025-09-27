@@ -74,6 +74,8 @@ pub struct TopBillResponse {
 #[derive(Debug, Serialize, Clone)]
 pub struct CategoryInfo {
     pub id: i32,
+    pub parent_id: i32,
+    pub sort: i32,
     pub name: String,
     pub category_type: String,
     pub icon: String,
@@ -124,6 +126,8 @@ impl From<Category> for CategoryInfo {
     fn from(category: Category) -> Self {
         CategoryInfo {
             id: category.id,
+            parent_id: category.parent_id.unwrap_or(0),
+            sort: category.sort,
             name: category.name,
             category_type: category.category_type,
             icon: category.icon,
