@@ -1,8 +1,9 @@
 use lib_json::types::Type;
 use lib_sql::{
+    SqliteConnection,
     sources::Dao,
     traits::{CommInterface, Table},
-    utils::{Operator, Search}, SqliteConnection,
+    utils::{Operator, Search},
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,7 @@ pub fn init() -> Result<(), lib_sql::traits::Error> {
 fn init_table(dao: &Dao<SqliteConnection>) -> Result<(), lib_sql::traits::Error> {
     dao.create_table(&init_table_user())?;
     dao.create_table(&init_table_account())?;
+    dao.create_table(&init_table_asset_record())?;
     dao.create_table(&init_table_category())?;
     dao.create_table(&init_table_bill())?;
     dao.create_table(&init_table_template())?;
@@ -195,6 +197,92 @@ fn init_table_account() -> String {
             description TEXT NOT NULL DEFAULT '',
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
+        )"#
+    .to_string()
+}
+
+// 账户记录表：每个月记录一次资产
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub id: i32,
+    pub user_id: i32,
+    pub account_id: i32,
+    pub name: String,
+    pub description: String,
+    pub balance: f64,
+    pub date: String,
+    pub created_at: i32,
+}
+
+// 实现 Table 特征，实现 AssetRecord 表的相关操作
+impl Table for AccountRecord {
+    fn id() -> &'static str {
+        "id"
+    }
+
+    fn id_auto_increase() -> bool {
+        true
+    }
+
+    fn columns() -> Vec<&'static str> {
+        vec![
+            "id",
+            "user_id",
+            "account_id",
+            "name",
+            "description",
+            "balance",
+            "date",
+            "created_at",
+        ]
+    }
+
+    fn id_value(&self) -> String {
+        self.id.to_string()
+    }
+
+    fn table_name() -> &'static str {
+        "account_record"
+    }
+
+    fn from_json_object(v: &lib_json::object::JsonObject) -> Result<Self, lib_sql::traits::Error> {
+        let mut record = Self::default();
+        record.id = v.get_i32("id").unwrap_or(0);
+        record.user_id = v.get_i32("user_id").unwrap_or(0);
+        record.account_id = v.get_i32("account_id").unwrap_or(0);
+        record.name = v.get_str("name").unwrap_or("").to_string();
+        record.description = v.get_str("description").unwrap_or("").to_string();
+        record.balance = v.get_f64("balance").unwrap_or(0.0);
+        record.date = v.get_str("date").unwrap_or("").to_string();
+        record.created_at = v.get_i32("created_at").unwrap_or(0);
+        Ok(record)
+    }
+
+    fn to_json_object(&self) -> Result<lib_json::object::JsonObject, lib_sql::traits::Error> {
+        let mut obj = lib_json::object::JsonObject::new();
+        obj.set_i32("id", self.id);
+        obj.set_i32("user_id", self.user_id);
+        obj.set_i32("account_id", self.account_id);
+        obj.set_str("name", &self.name);
+        obj.set_str("description", &self.description);
+        obj.set_f64("balance", self.balance);
+        obj.set_str("date", &self.date);
+        obj.set_i32("created_at", self.created_at);
+        Ok(obj)
+    }
+}
+
+// 创建资产记录表
+fn init_table_asset_record() -> String {
+    r#"CREATE TABLE IF NOT EXISTS account_record (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            account_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL,
+            balance REAL NOT NULL DEFAULT 0.0,
+            date TEXT NOT NULL,
+            created_at INTEGER NOT NULL
         )"#
     .to_string()
 }

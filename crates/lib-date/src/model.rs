@@ -35,6 +35,10 @@ impl Calendar {
         self.now.minute()
     }
 
+    pub fn second(&self) -> u32 {
+        self.now.second()
+    }
+
     pub fn week_beg(&self) -> Self {
         let week_beg = self.now - Duration::days(self.now.weekday().num_days_from_monday() as i64);
         Self::from_datetime(&week_beg).days_beg(0)

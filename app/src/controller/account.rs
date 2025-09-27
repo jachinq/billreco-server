@@ -316,6 +316,9 @@ pub async fn handle_get_total_assets(user: User) -> impl Responder {
                 .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
         }
     };
+    
+    // 模拟一下延迟
+    tokio::time::sleep(std::time::Duration::from_millis(5000)).await;
 
     match dao.list_all::<Account>() {
         Ok(accounts) => {

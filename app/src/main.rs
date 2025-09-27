@@ -13,6 +13,7 @@ mod controller;
 mod middleware;
 mod model;
 mod utils;
+mod job;
 
 use controller::account::*;
 use controller::auth::*;
@@ -39,6 +40,9 @@ async fn main() -> io::Result<()> {
         log::log_err(&format!("init database error: {:?}", e));
         return Err(io::Error::new(io::ErrorKind::Other, "init database error"));
     };
+
+    // 启动定时任务
+    job::account::start();
 
     let ip = "0.0.0.0";
     let port = 3000;

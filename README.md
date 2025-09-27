@@ -19,7 +19,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 ```
 cd docker
-docker build -t billreco .
+docker build -t billreco-server .
 ```
 
 将根路径下 `conf/config.toml` 复制到 `docker/conf` 下，运行镜像
