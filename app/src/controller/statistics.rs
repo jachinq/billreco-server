@@ -4,7 +4,7 @@
 use actix_web::{HttpResponse, Responder, web};
 use lib_date::Calendar;
 use serde::Serialize;
-use std::{collections::HashMap, fmt::Debug};
+use std::{cmp::Ordering, collections::HashMap, fmt::Debug};
 
 use crate::{
     controller::{bill::{build_bill_response, BillResponse}, category::build_category_tree}, model::{Account, Bill, Category, User}, utils::auth_db::UserDao, JsonResult
@@ -29,6 +29,7 @@ pub struct StatisticsResponse {
 // 分类统计
 #[derive(Debug, Serialize)]
 pub struct CategoryStat {
+    pub parent_category_id: i32,
     pub category_id: i32,
     pub category_name: String,
     pub amount: f64,
@@ -150,16 +151,18 @@ fn calculate_first_category_stats(
     // 组装最后返回的数据
     let mut stats: Vec<CategoryStat> = category_bills_map
         .into_iter()
-        .filter_map(|(category_id, bills)| {
+        .filter_map(|(category_id, mut bills)| {
             let amount = bills.iter().map(|b| b.amount).sum();
+            bills.sort_by(|a, b| b.amount.partial_cmp(&a.amount).unwrap_or(Ordering::Equal));
             categories_tree
                 .iter()
                 .find(|c| c.id == category_id)
                 .map(|category| CategoryStat {
+                    parent_category_id:  category.parent_id.unwrap_or(0),
                     category_id,
                     category_name: category.name.clone(),
                     amount,
-                    percentage: format!("{:.2}%", (amount / total_amount) * 100.0),
+                    percentage: format!("{:.0}%", (amount / total_amount) * 100.0),
                     color: category.color.clone(),
                     bills: bills.into_iter().map(|b| build_bill_response(b, accounts, categories)).collect(),
                 })
@@ -209,16 +212,18 @@ fn calculate_second_category_stats(
     // 组装最后返回的数据
     let mut stats: Vec<CategoryStat> = category_bills_map
         .into_iter()
-        .filter_map(|(category_id, bills)| {
+        .filter_map(|(category_id, mut bills)| {
             let amount = bills.iter().map(|b| b.amount).sum();
+            bills.sort_by(|a, b| b.amount.partial_cmp(&a.amount).unwrap_or(Ordering::Equal));
             categories
                 .iter()
                 .find(|c| c.id == category_id && c.parent_id.unwrap_or(0) != 0)
                 .map(|category| CategoryStat {
+                    parent_category_id: category.parent_id.unwrap_or(0),
                     category_id,
                     category_name: category.name.clone(),
                     amount,
-                    percentage: format!("{:.2}%", (amount / total_amount) * 100.0),
+                    percentage: format!("{:.0}%", (amount / total_amount) * 100.0),
                     color: category.color.clone(),
                     bills: bills.into_iter().map(|b| build_bill_response(b, accounts, categories)).collect(),
                 })

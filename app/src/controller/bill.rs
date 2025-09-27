@@ -63,6 +63,13 @@ pub struct BillResponse {
     pub updated_at: String,
 }
 
+// 获取金额最高的收入支出账单
+#[derive(Debug, Serialize, Clone)]
+pub struct TopBillResponse {
+    expense: Vec<BillResponse>,
+    income: Vec<BillResponse>,
+}
+
 // 分类信息
 #[derive(Debug, Serialize, Clone)]
 pub struct CategoryInfo {
@@ -229,7 +236,11 @@ fn update_account_balance(
 }
 
 // 构建完整的账单响应（包含关联数据）
-pub fn build_bill_response(bill: Bill, accounts: &[Account], categories: &[Category]) -> BillResponse {
+pub fn build_bill_response(
+    bill: Bill,
+    accounts: &[Account],
+    categories: &[Category],
+) -> BillResponse {
     let account = accounts.iter().find(|a| a.id == bill.account_id);
     let category = if let Some(category_id) = bill.category_id {
         categories.iter().find(|c| c.id == category_id)
@@ -359,54 +370,6 @@ fn build_search(query: &std::collections::HashMap<String, String>, user: &User) 
     search.sort.add("date", true);
 
     Some(search)
-}
-
-// 4.1 获取账单列表（带分页和过滤）
-pub async fn handle_list_bills(
-    query: web::Query<std::collections::HashMap<String, String>>,
-    user: User,
-) -> impl Responder {
-    let dao = match UserDao::new(user.id) {
-        Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
-    };
-
-    let accounts = dao.all::<Account>().unwrap_or_default();
-    let categories = dao.all::<Category>().unwrap_or_default();
-
-    // 过滤
-    let search = build_search(&query, &user);
-    let mut search = match search {
-        Some(search) => search,
-        None => return HttpResponse::Ok().json(JsonResult::<()>::error("Invalid query")),
-    };
-
-    // 获取所有数据
-    let bills = match dao.search::<Bill>(&mut search) {
-        Ok(bills) => bills,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
-    };
-
-    let total = search.total;
-
-    // 构建响应
-    let bill_responses: Vec<BillResponse> = bills
-        .into_iter()
-        .map(|bill| build_bill_response(bill, &accounts, &categories))
-        .collect();
-
-    let response = PaginatedBillResponse {
-        list: bill_responses,
-        total,
-    };
-
-    HttpResponse::Ok().json(JsonResult::success(response))
 }
 
 // 4.2 获取账单详情
@@ -813,15 +776,15 @@ pub async fn handle_batch_delete_bills(
     HttpResponse::Ok().json(JsonResult::success(message))
 }
 
-// 4.7 获取最近账单
-pub async fn handle_recent_bills(
+// 4.7 获取金额最大的支出和收入账单
+pub async fn handle_top_bills(
     query: web::Query<std::collections::HashMap<String, String>>,
     user: User,
 ) -> impl Responder {
     let limit = query
         .get("limit")
         .and_then(|l| l.parse::<isize>().ok())
-        .unwrap_or(10);
+        .unwrap_or(5);
 
     let dao = match UserDao::new(user.id) {
         Ok(dao) => dao,
@@ -831,13 +794,23 @@ pub async fn handle_recent_bills(
         }
     };
 
-    let mut search = Search::default();
-    search.start = 0;
-    search.limit = limit;
-    search.sort.add("date", true);
-    search.matcher.and("user_id", Operator::Eq, user.id);
+    // 查询支出
+    let mut search = build_search(&query, &user).unwrap_or_default();
+    search.sort.insert(0, "amount", true);
+    search.matcher.and_str("bill_type", Operator::Eq, "expense");
+    let expense_bills = match dao.search::<Bill>(&mut search) {
+        Ok(bills) => bills,
+        Err(e) => {
+            return HttpResponse::InternalServerError()
+                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
+        }
+    };
 
-    let bills = match dao.search::<Bill>(&mut search) {
+    // 查询收入
+    let mut search = build_search(&query, &user).unwrap_or_default();
+    search.sort.insert(0, "amount", true);
+    search.matcher.and_str("bill_type", Operator::Eq, "income");
+    let income_bills = match dao.search::<Bill>(&mut search) {
         Ok(bills) => bills,
         Err(e) => {
             return HttpResponse::InternalServerError()
@@ -848,12 +821,21 @@ pub async fn handle_recent_bills(
     let accounts = dao.all::<Account>().unwrap_or_default();
     let categories = dao.all::<Category>().unwrap_or_default();
 
-    let bill_responses: Vec<BillResponse> = bills
+    let expense_bill_responses: Vec<BillResponse> = expense_bills
+        .into_iter()
+        .map(|bill| build_bill_response(bill, &accounts, &categories))
+        .collect();
+    let income_bill_responses: Vec<BillResponse> = income_bills
         .into_iter()
         .map(|bill| build_bill_response(bill, &accounts, &categories))
         .collect();
 
-    HttpResponse::Ok().json(JsonResult::success(bill_responses))
+    let top_bill_responses = TopBillResponse {
+        expense: expense_bill_responses,
+        income: income_bill_responses,
+    };
+
+    HttpResponse::Ok().json(JsonResult::success(top_bill_responses))
 }
 
 // 4.8 搜索账单

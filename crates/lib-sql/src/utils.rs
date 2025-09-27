@@ -164,6 +164,21 @@ impl Matcher {
         self
     }
 
+    /// 拼接 and 条件
+    /// # Examples
+    /// ```
+    ///
+    /// use lib_sql::utils::Operator;
+    /// use lib_sql::utils::Matcher;
+    /// let mut matcher = Matcher::new();
+    /// matcher.and_str("id", Operator::Eq, "value");
+    /// ```
+    pub fn and_str<T: ToString>(&mut self, key: &str, op: Operator, value: T) -> &Self {
+        let cond = Cond::new(key, op, format!("'{}'", value.to_string()));
+        self.conds_and.push(cond.parse());
+        self
+    }
+
     /// 拼接另一个 and 条件
     /// # Examples
     /// ```
@@ -270,6 +285,20 @@ impl Comparator {
     pub fn add(&mut self, key: &str, desc: bool) {
         self.list
             .push(format!("{} {}", key, if desc { "desc" } else { "asc" }));
+    }
+
+    /// 添加排序
+    /// # Examples
+    /// ```
+    /// use lib_sql::utils::Comparator;
+    /// // sql: order by id desc,name asc;
+    /// let mut comp = Comparator::new();
+    /// comp.insert(0, "id", true);
+    /// comp.insert(1, "name", false);
+    /// ```
+    pub fn insert(&mut self, index: usize, key: &str, desc: bool) {
+        self.list
+            .insert(index, format!("{} {}", key, if desc { "desc" } else { "asc" }));
     }
 
     /// 清空排序字段

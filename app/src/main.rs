@@ -78,11 +78,10 @@ async fn main() -> io::Result<()> {
             .route("/api/categories/{id}", web::delete().to(handle_delete_category))
 
             // 账单相关路由
-            .route("/api/bills", web::get().to(handle_list_bills))
             .route("/api/bills", web::post().to(handle_create_bill))
             .route("/api/bills/batch", web::delete().to(handle_batch_delete_bills))
-            .route("/api/bills/recent", web::get().to(handle_recent_bills))
             .route("/api/bills/search", web::get().to(handle_search_bills))
+            .route("/api/bills/top", web::get().to(handle_top_bills))
             .route("/api/bills/{id}", web::get().to(handle_get_bill))
             .route("/api/bills/{id}", web::put().to(handle_update_bill))
             .route("/api/bills/{id}", web::delete().to(handle_delete_bill))
