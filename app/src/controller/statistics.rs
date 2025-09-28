@@ -7,7 +7,13 @@ use serde::Serialize;
 use std::{cmp::Ordering, collections::HashMap, fmt::Debug};
 
 use crate::{
-    controller::{bill::{build_bill_response, BillResponse}, category::build_category_tree}, model::{Account, Bill, Category, User}, utils::auth_db::UserDao, JsonResult
+    JsonResult,
+    controller::{
+        bill::{BillResponse, build_bill_response},
+        category::build_category_tree,
+    },
+    model::{Account, AccountRecord, Bill, Category, User},
+    utils::auth_db::UserDao,
 };
 use lib_sql::{
     sources::Dao,
@@ -72,6 +78,14 @@ pub struct YearlyResponse {
     pub balance: f64,
     pub monthly_data: Vec<MonthlyStat>,
     pub top_categories: Vec<CategoryStat>,
+}
+
+// 月度统计
+#[derive(Debug, Serialize)]
+pub struct MonthlyAssetStat {
+    pub month: String,
+    pub balance: f64,
+    pub accounts: Vec<AccountRecord>,
 }
 
 // 辅助函数：根据日期过滤账单
@@ -158,13 +172,16 @@ fn calculate_first_category_stats(
                 .iter()
                 .find(|c| c.id == category_id)
                 .map(|category| CategoryStat {
-                    parent_category_id:  category.parent_id.unwrap_or(0),
+                    parent_category_id: category.parent_id.unwrap_or(0),
                     category_id,
                     category_name: category.name.clone(),
                     amount,
                     percentage: format!("{:.0}%", (amount / total_amount) * 100.0),
                     color: category.color.clone(),
-                    bills: bills.into_iter().map(|b| build_bill_response(b, accounts, categories)).collect(),
+                    bills: bills
+                        .into_iter()
+                        .map(|b| build_bill_response(b, accounts, categories))
+                        .collect(),
                 })
         })
         .collect();
@@ -225,7 +242,10 @@ fn calculate_second_category_stats(
                     amount,
                     percentage: format!("{:.0}%", (amount / total_amount) * 100.0),
                     color: category.color.clone(),
-                    bills: bills.into_iter().map(|b| build_bill_response(b, accounts, categories)).collect(),
+                    bills: bills
+                        .into_iter()
+                        .map(|b| build_bill_response(b, accounts, categories))
+                        .collect(),
                 })
         })
         .collect();
@@ -531,7 +551,8 @@ pub async fn handle_yearly_statistics(
 
     let accounts = dao.all::<Account>().unwrap_or_default();
     // 分类统计
-    let top_categories = calculate_first_category_stats(&year_bills, &categories, &accounts, "expense");
+    let top_categories =
+        calculate_first_category_stats(&year_bills, &categories, &accounts, "expense");
 
     let response = YearlyResponse {
         total_expense,
@@ -542,4 +563,42 @@ pub async fn handle_yearly_statistics(
     };
 
     HttpResponse::Ok().json(JsonResult::success(response))
+}
+
+// 5.7 获取月度资产统计
+pub async fn handle_monthly_asset_statistics(
+    query: web::Query<HashMap<String, String>>,
+    user: User,
+) -> impl Responder {
+    let month = Calendar::now().month();
+
+    let dao = match UserDao::new(user.id) {
+        Ok(dao) => dao,
+        Err(e) => {
+            return HttpResponse::InternalServerError()
+                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
+        }
+    };
+
+    let accounts = dao.all::<AccountRecord>().unwrap_or_default();
+
+    let year = format!("{:04}", Calendar::now().year());
+    let mut result = Vec::new();
+    for month in 1..=month {
+        let month = format!("{:02}", month);
+        let start = format!("{}-{}", year, month);
+        let month_accounts = accounts.clone()
+            .into_iter()
+            .filter(|a| a.date.starts_with(&start))
+            .collect::<Vec<_>>();
+        let balance = month_accounts.iter().map(|a| a.balance).sum::<f64>();
+        println!("Month {}: {:?}", start, month_accounts);
+        result.push(MonthlyAssetStat {
+            month: start,
+            balance,
+            accounts: month_accounts,
+        });
+    }
+
+    HttpResponse::Ok().json(JsonResult::success(result))
 }

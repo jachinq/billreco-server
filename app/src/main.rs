@@ -96,6 +96,7 @@ async fn main() -> io::Result<()> {
             .route("/api/statistics/categories", web::get().to(handle_category_statistics))
             .route("/api/statistics/overview", web::get().to(handle_overview_statistics))
             .route("/api/statistics/yearly", web::get().to(handle_yearly_statistics))
+            .route("/api/statistics/assets", web::get().to(handle_monthly_asset_statistics))
 
             // 模板相关路由
             .route("/api/templates", web::get().to(handle_list_templates))
