@@ -278,7 +278,7 @@ pub fn build_bill_response(
 fn build_search(query: &std::collections::HashMap<String, String>, user: &User) -> Option<Search> {
     let mut search = Search::default();
     if let Some(bill_type) = query.get("bill_type") {
-        search.matcher.and("bill_type", Operator::Eq, bill_type);
+        search.matcher.and_str("bill_type", Operator::Eq, bill_type);
     }
 
     if let Some(category_id_str) = query.get("categoryId") {
