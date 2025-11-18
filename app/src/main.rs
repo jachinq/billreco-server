@@ -6,6 +6,7 @@ use actix_web::{web, App, HttpResponse, HttpServer, Responder};
 use app::JsonResult;
 use env_logger::Env;
 use lib_log::log;
+use lib_sql::utils::read_config;
 use serde::{Deserialize, Serialize};
 use std::io;
 
@@ -35,6 +36,12 @@ async fn main() -> io::Result<()> {
     }
     env_logger::init_from_env(Env::default().default_filter_or("info"));
 
+    let config = read_config("./conf/config.toml");
+    if let Err(e) = config {
+        return Err(io::Error::new(io::ErrorKind::Other, format!("{:?}", e)));
+    }
+    let config = config.unwrap();
+
     // 初始化数据库
     if let Err(e) = init() {
         log::log_err(&format!("init database error: {:?}", e));
@@ -46,7 +53,8 @@ async fn main() -> io::Result<()> {
 
     let ip = "0.0.0.0";
     let port = 3000;
-    log::log_info(&format!("Server started on http://{}:{}", ip, port));
+    let webdir = config.webdir.unwrap_or("./web/".to_string());
+    log::log_info(&format!("Server started on http://{}:{}, mapped to {}", ip, port, webdir));
     // 启动 HTTP 服务
     HttpServer::new(move || {
         App::new()
@@ -114,7 +122,7 @@ async fn main() -> io::Result<()> {
             .wrap(Logger::default()) // 日志记录中间件
             .app_data(web::JsonConfig::default().error_handler(handle_server_error)) //
             .app_data(web::Data::new(AppState {}))
-            // .service(actix_files::Files::new("/", &web_dir).index_file("index.html"))
+            .service(actix_files::Files::new("/", &webdir).index_file("index.html"))
             .default_service(web::get().to(handle_all_others))
     })
     .bind(&format!("{}:{}", ip, port))?
