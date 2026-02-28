@@ -306,7 +306,10 @@ fn build_search(query: &std::collections::HashMap<String, String>, user: &User) 
 
     if let Some(account_id_str) = query.get("accountId") {
         if let Ok(account_id) = account_id_str.parse::<i32>() {
-            search.matcher.and("account_id", Operator::Eq, account_id);
+            let mut matcher = Matcher::new();
+            matcher.or("account_id", Operator::Eq, account_id);
+            matcher.or("target_account_id", Operator::Eq, account_id);
+            search.matcher.and_matcher(matcher);
         }
     }
 
