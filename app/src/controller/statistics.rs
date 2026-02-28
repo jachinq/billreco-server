@@ -570,8 +570,6 @@ pub async fn handle_monthly_asset_statistics(
     query: web::Query<HashMap<String, String>>,
     user: User,
 ) -> impl Responder {
-    let month = Calendar::now().month();
-
     let dao = match UserDao::new(user.id) {
         Ok(dao) => dao,
         Err(e) => {
@@ -582,23 +580,54 @@ pub async fn handle_monthly_asset_statistics(
 
     let accounts = dao.all::<AccountRecord>().unwrap_or_default();
 
-    let year = format!("{:04}", Calendar::now().year());
+    let now = Calendar::now();
+    let months = recent_month_keys(now.year(), now.month() as i32);
     let mut result = Vec::new();
-    for month in 1..=month {
-        let month = format!("{:02}", month);
-        let start = format!("{}-{}", year, month);
-        let month_accounts = accounts.clone()
-            .into_iter()
-            .filter(|a| a.date.starts_with(&start))
+    for month_key in months {
+        let month_accounts = accounts
+            .iter()
+            .filter(|a| a.date.starts_with(&month_key))
+            .cloned()
             .collect::<Vec<_>>();
         let balance = month_accounts.iter().map(|a| a.balance).sum::<f64>();
-        println!("Month {}: {:?}", start, month_accounts);
         result.push(MonthlyAssetStat {
-            month: start,
+            month: month_key,
             balance,
             accounts: month_accounts,
         });
     }
 
     HttpResponse::Ok().json(JsonResult::success(result))
+}
+
+/// 获取最近N个月的月份字符串
+fn recent_month_keys(year: i32, month: i32) -> Vec<String> {
+    let mut months = Vec::with_capacity(12);
+    for i in (1..=12).rev() {
+        let total_month = year * 12 + month - 1 - i;
+        let y = total_month / 12;
+        let m = total_month % 12 + 1;
+        months.push(format!("{:04}-{:02}", y, m));
+    }
+    months
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recent_month_keys;
+
+    #[test]
+    fn recent_month_keys_excludes_current_month() {
+        let months = recent_month_keys(2026, 2);
+        assert_eq!(months.len(), 12);
+        assert_eq!(months.first().unwrap(), "2025-02");
+        assert_eq!(months.last().unwrap(), "2026-01");
+        assert_eq!(
+            months,
+            vec![
+                "2025-02", "2025-03", "2025-04", "2025-05", "2025-06", "2025-07",
+                "2025-08", "2025-09", "2025-10", "2025-11", "2025-12", "2026-01",
+            ]
+        );
+    }
 }
