@@ -208,27 +208,30 @@ pub async fn handle_delete_account(path: web::Path<i32>, user: User) -> impl Res
         Err(resp) => return resp,
     };
 
-    // 仍有关联账单时拒绝删除，避免产生无法再修改/删除的孤儿账单
-    let mut search = Search::new();
-    let mut related = Matcher::new();
-    related.or("account_id", Operator::Eq, account.id);
-    related.or("target_account_id", Operator::Eq, account.id);
-    search.matcher.and_matcher(related);
-    search.start = 0;
-    search.limit = 1;
-    match dao.search::<Bill>(&mut search) {
-        Ok(_) if search.total > 0 => {
-            return bad_request(&format!(
-                "该账户仍有 {} 条关联账单，请先删除或转移这些账单",
-                search.total
-            ));
+    // 仍有关联账单时拒绝删除，避免产生无法再修改/删除的孤儿账单。
+    // 检查与删除放在同一事务中，防止并发创建账单
+    let result = dao.transaction(|| -> Result<Result<(), i64>, lib_sql::traits::Error> {
+        let mut search = Search::new();
+        let mut related = Matcher::new();
+        related.or("account_id", Operator::Eq, account.id);
+        related.or("target_account_id", Operator::Eq, account.id);
+        search.matcher.and_matcher(related);
+        search.start = 0;
+        search.limit = 1;
+        dao.search::<Bill>(&mut search)?;
+        if search.total > 0 {
+            return Ok(Err(search.total));
         }
-        Ok(_) => {}
-        Err(e) => return internal_error("Database error", e),
-    }
+        dao.delete(account)?;
+        Ok(Ok(()))
+    });
 
-    match dao.delete(account) {
-        Ok(_) => HttpResponse::Ok().json(JsonResult::<()>::default()),
+    match result {
+        Ok(Ok(())) => HttpResponse::Ok().json(JsonResult::<()>::default()),
+        Ok(Err(count)) => bad_request(&format!(
+            "该账户仍有 {} 条关联账单，请先删除或转移这些账单",
+            count
+        )),
         Err(e) => internal_error("Failed to delete account", e),
     }
 }
