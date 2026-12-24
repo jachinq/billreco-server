@@ -1,0 +1,14 @@
+app/src/controller/account.rs
+  h_265aca826d0575 211-223,225-234
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d38c901b0bee7f20254640bcd2211d72f6d114aa",
+  "prompts": {},
+  "humans": {
+    "h_265aca826d0575": {
+      "author": "Jachin <jachinq@163.com>"
+    }
+  }
+}
