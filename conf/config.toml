@@ -1,2 +1,5 @@
 # 配置数据库连接
 datasource="./data/data.db"
+# JWT 签名密钥（建议使用 32 位以上的随机字符串）。
+# 环境变量 BILLRECO_JWT_SECRET 优先；均未配置时启动会随机生成，重启后已签发的 token 失效。
+# jwt_secret="change-me-to-a-long-random-string"

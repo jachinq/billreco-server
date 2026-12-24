@@ -1,5 +1,4 @@
 // 模板相关接口
-#![allow(dead_code, unused_variables)]
 
 use actix_web::{HttpResponse, Responder, web};
 use lib_date::Calendar;
@@ -8,9 +7,11 @@ use std::collections::HashMap;
 
 use crate::{
     JsonResult,
+    controller::{bad_request, internal_error, not_found, parse_pagination},
     model::{Account, Category, Template, User},
+    utils::{auth_db::UserDao, balance::BILL_TYPES},
 };
-use lib_sql::{sources::Dao, traits::CommInterface};
+use lib_sql::traits::Error;
 
 // 创建模板请求结构体
 #[derive(Debug, Deserialize)]
@@ -84,9 +85,9 @@ pub struct AccountInfo {
 pub struct PaginatedTemplateResponse {
     pub data: Vec<TemplateResponse>,
     pub total: usize,
-    pub page: i32,
-    pub page_size: i32,
-    pub total_pages: i32,
+    pub page: i64,
+    pub page_size: i64,
+    pub total_pages: i64,
 }
 
 impl From<Template> for TemplateResponse {
@@ -132,157 +133,115 @@ impl From<Account> for AccountInfo {
     }
 }
 
+fn open_dao(user: &User) -> Result<UserDao, HttpResponse> {
+    UserDao::new(user.id).map_err(|e| internal_error("Database error", e))
+}
+
+/// 加载当前用户的模板，并按 filter 过滤后填充关联数据
+fn load_templates(
+    dao: &UserDao,
+    filter: impl Fn(&Template) -> bool,
+) -> Result<Vec<Template>, HttpResponse> {
+    dao.all::<Template>()
+        .map(|list| list.into_iter().filter(|t| filter(t)).collect())
+        .map_err(|e| internal_error("Database error", e))
+}
+
+/// 校验模板引用的分类、账户都属于当前用户
+fn validate_template(dao: &UserDao, template: &mut Template) -> Result<(), HttpResponse> {
+    if template.name.trim().is_empty() {
+        return Err(bad_request("Template name is required"));
+    }
+    if !BILL_TYPES.contains(&template.bill_type.as_str()) {
+        return Err(bad_request("Invalid bill type"));
+    }
+    if template.amount.is_some_and(|a| !a.is_finite() || a < 0.0) {
+        return Err(bad_request("Invalid amount"));
+    }
+    if template.bill_type != "transfer" {
+        template.target_account_id = None;
+    }
+    let check = |result: Result<bool, Error>, message: &str| match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(bad_request(message)),
+        Err(e) => Err(internal_error("Database error", e)),
+    };
+    if let Some(id) = template.category_id {
+        check(dao.get::<Category>(id).map(|c| c.is_some()), "Category not found")?;
+    }
+    if let Some(id) = template.account_id {
+        check(dao.get::<Account>(id).map(|a| a.is_some()), "Account not found")?;
+    }
+    if let Some(id) = template.target_account_id {
+        check(dao.get::<Account>(id).map(|a| a.is_some()), "Target account not found")?;
+    }
+    Ok(())
+}
+
 // 获取模板列表（分页）
 pub async fn handle_list_templates(
     user: User,
     query: web::Query<HashMap<String, String>>,
 ) -> impl Responder {
-    let user_id = user.id;
-    let page = query
-        .get("page")
-        .and_then(|p| p.parse::<i32>().ok())
-        .unwrap_or(1);
-    let page_size = query
-        .get("pageSize")
-        .and_then(|p| p.parse::<i32>().ok())
-        .unwrap_or(20);
-
-    let dao = match Dao::new() {
+    let (page, page_size) = parse_pagination(&query, 20, 200);
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
+    };
+    let templates = match load_templates(&dao, |_| true) {
+        Ok(list) => list,
+        Err(resp) => return resp,
     };
 
-    // 获取所有模板并筛选当前用户的模板
-    let templates = match dao.list_all::<Template>() {
-        Ok(templates) => templates,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
-    };
-
-    let user_templates: Vec<Template> = templates
+    let total = templates.len();
+    let total_pages = (total as i64 + page_size - 1) / page_size;
+    let page_items = templates
         .into_iter()
-        .filter(|template| template.user_id == user_id)
+        .skip(((page - 1) * page_size) as usize)
+        .take(page_size as usize)
         .collect();
 
-    let total = user_templates.len();
-    let total_pages = ((total as f64) / (page_size as f64)).ceil() as i32;
-
-    // 分页处理
-    let start = ((page - 1) * page_size) as usize;
-    let end = std::cmp::min(start + page_size as usize, total);
-    let paginated_templates = if start < total {
-        user_templates[start..end].to_vec()
-    } else {
-        Vec::new()
-    };
-
-    // 获取关联数据
-    let template_responses = match populate_template_relations(&dao, paginated_templates) {
-        Ok(responses) => responses,
-        Err(e) => {
-            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-                "Failed to populate relations: {:?}",
-                e
-            )));
-        }
-    };
-
-    let response = PaginatedTemplateResponse {
-        data: template_responses,
+    HttpResponse::Ok().json(JsonResult::success(PaginatedTemplateResponse {
+        data: populate_template_relations(&dao, page_items),
         total,
         page,
         page_size,
         total_pages,
-    };
-
-    HttpResponse::Ok().json(JsonResult::success(response))
+    }))
 }
 
 // 获取所有模板（不分页）
 pub async fn handle_list_all_templates(user: User) -> impl Responder {
-    let user_id = user.id;
-
-    let dao = match Dao::new() {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    let templates = match dao.list_all::<Template>() {
-        Ok(templates) => templates,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
+    match load_templates(&dao, |_| true) {
+        Ok(list) => {
+            HttpResponse::Ok().json(JsonResult::success(populate_template_relations(&dao, list)))
         }
-    };
+        Err(resp) => resp,
+    }
+}
 
-    let user_templates: Vec<Template> = templates
-        .into_iter()
-        .filter(|template| template.user_id == user_id)
-        .collect();
-
-    // 获取关联数据
-    let template_responses = match populate_template_relations(&dao, user_templates) {
-        Ok(responses) => responses,
-        Err(e) => {
-            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-                "Failed to populate relations: {:?}",
-                e
-            )));
-        }
-    };
-
-    HttpResponse::Ok().json(JsonResult::success(template_responses))
+/// 返回单个模板（含关联数据）
+fn single_template(dao: &UserDao, template: Template) -> HttpResponse {
+    match populate_template_relations(dao, vec![template]).into_iter().next() {
+        Some(response) => HttpResponse::Ok().json(JsonResult::success(response)),
+        None => not_found("Template not found"),
+    }
 }
 
 // 获取模板详情
 pub async fn handle_get_template(path: web::Path<i32>, user: User) -> impl Responder {
-    let template_id = path.into_inner();
-    let user_id = user.id;
-
-    let dao = match Dao::new() {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    let templates = match dao.list_all::<Template>() {
-        Ok(templates) => templates,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
-    };
-
-    if let Some(template) = templates
-        .iter()
-        .find(|t| t.id == template_id && t.user_id == user_id)
-    {
-        let template_responses = match populate_template_relations(&dao, vec![template.clone()]) {
-            Ok(responses) => responses,
-            Err(e) => {
-                return HttpResponse::InternalServerError().json(JsonResult::<()>::error(
-                    &format!("Failed to populate relations: {:?}", e),
-                ));
-            }
-        };
-
-        if let Some(response) = template_responses.into_iter().next() {
-            HttpResponse::Ok().json(JsonResult::success(response))
-        } else {
-            HttpResponse::NotFound().json(JsonResult::<()>::error("Template not found"))
-        }
-    } else {
-        HttpResponse::NotFound().json(JsonResult::<()>::error("Template not found"))
+    match dao.get::<Template>(path.into_inner()) {
+        Ok(Some(template)) => single_template(&dao, template),
+        Ok(None) => not_found("Template not found"),
+        Err(e) => internal_error("Database error", e),
     }
 }
 
@@ -291,31 +250,16 @@ pub async fn handle_create_template(
     req: web::Json<CreateTemplateRequest>,
     user: User,
 ) -> impl Responder {
-    let user_id = user.id;
-
-    // 验证必填字段
-    if req.name.trim().is_empty() {
-        return HttpResponse::BadRequest()
-            .json(JsonResult::<()>::error("Template name is required"));
-    }
-
-    if !["expense", "income", "transfer"].contains(&req.bill_type.as_str()) {
-        return HttpResponse::BadRequest().json(JsonResult::<()>::error("Invalid bill type"));
-    }
-
-    let dao = match Dao::new() {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
 
     let now = Calendar::now().timestamp() as i32;
-    let new_template = Template {
-        id: 0, // 数据库会自动生成
-        user_id,
-        name: req.name.clone(),
+    let mut template = Template {
+        id: 0,
+        user_id: user.id,
+        name: req.name.trim().to_string(),
         description: req.description.clone(),
         bill_type: req.bill_type.clone(),
         amount: req.amount,
@@ -325,34 +269,16 @@ pub async fn handle_create_template(
         created_at: now,
         updated_at: now,
     };
+    if let Err(resp) = validate_template(&dao, &mut template) {
+        return resp;
+    }
 
-    match dao.add(new_template) {
-        Ok(_) => {
-            // 获取新创建的模板
-            let templates = dao.list_all::<Template>().unwrap_or_default();
-            if let Some(template) = templates
-                .iter()
-                .filter(|t| t.user_id == user_id && t.name == req.name)
-                .max_by_key(|t| t.created_at)
-            {
-                let template_responses =
-                    match populate_template_relations(&dao, vec![template.clone()]) {
-                        Ok(responses) => responses,
-                        Err(_) => vec![TemplateResponse::from(template.clone())],
-                    };
-
-                if let Some(response) = template_responses.into_iter().next() {
-                    return HttpResponse::Ok().json(JsonResult::success(response));
-                }
-            }
-
-            // 如果找不到新创建的模板，返回创建成功信息
-            HttpResponse::Ok().json(JsonResult::success("Template created successfully"))
+    match dao.add(template.clone()) {
+        Ok(id) => {
+            template.id = id;
+            single_template(&dao, template)
         }
-        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-            "Failed to create template: {:?}",
-            e
-        ))),
+        Err(e) => internal_error("Failed to create template", e),
     }
 }
 
@@ -362,135 +288,62 @@ pub async fn handle_update_template(
     req: web::Json<UpdateTemplateRequest>,
     user: User,
 ) -> impl Responder {
-    let template_id = path.into_inner();
-    let user_id = user.id;
-
-    let dao = match Dao::new() {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
+    };
+    let mut template = match dao.get::<Template>(path.into_inner()) {
+        Ok(Some(template)) => template,
+        Ok(None) => return not_found("Template not found"),
+        Err(e) => return internal_error("Database error", e),
     };
 
-    // 获取现有模板
-    let templates = match dao.list_all::<Template>() {
-        Ok(templates) => templates,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
-    };
-
-    let mut template = match templates
-        .iter()
-        .find(|t| t.id == template_id && t.user_id == user_id)
-    {
-        Some(template) => template.clone(),
-        None => {
-            return HttpResponse::NotFound().json(JsonResult::<()>::error("Template not found"));
-        }
-    };
-
-    // 更新字段
-    if let Some(ref name) = req.name {
-        if name.trim().is_empty() {
-            return HttpResponse::BadRequest()
-                .json(JsonResult::<()>::error("Template name cannot be empty"));
-        }
-        template.name = name.clone();
+    if let Some(name) = &req.name {
+        template.name = name.trim().to_string();
     }
-
-    if let Some(ref description) = req.description {
+    if let Some(description) = &req.description {
         template.description = Some(description.clone());
     }
-
-    if let Some(ref bill_type) = req.bill_type {
-        if !["expense", "income", "transfer"].contains(&bill_type.as_str()) {
-            return HttpResponse::BadRequest().json(JsonResult::<()>::error("Invalid bill type"));
-        }
+    if let Some(bill_type) = &req.bill_type {
         template.bill_type = bill_type.clone();
     }
-
     if let Some(amount) = req.amount {
         template.amount = Some(amount);
     }
-
     if let Some(category_id) = req.category_id {
         template.category_id = Some(category_id);
     }
-
     if let Some(account_id) = req.account_id {
         template.account_id = Some(account_id);
     }
-
     if let Some(target_account_id) = req.target_account_id {
         template.target_account_id = Some(target_account_id);
     }
-
+    if let Err(resp) = validate_template(&dao, &mut template) {
+        return resp;
+    }
     template.updated_at = Calendar::now().timestamp() as i32;
 
     match dao.set(template.clone()) {
-        Ok(_) => {
-            let template_responses = match populate_template_relations(&dao, vec![template]) {
-                Ok(responses) => responses,
-                Err(_) => {
-                    return HttpResponse::InternalServerError()
-                        .json(JsonResult::<()>::error("Failed to populate relations"));
-                }
-            };
-
-            if let Some(response) = template_responses.into_iter().next() {
-                HttpResponse::Ok().json(JsonResult::success(response))
-            } else {
-                HttpResponse::Ok().json(JsonResult::success("Template updated successfully"))
-            }
-        }
-        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-            "Failed to update template: {:?}",
-            e
-        ))),
+        Ok(_) => single_template(&dao, template),
+        Err(e) => internal_error("Failed to update template", e),
     }
 }
 
 // 删除模板
 pub async fn handle_delete_template(path: web::Path<i32>, user: User) -> impl Responder {
-    let template_id = path.into_inner();
-    let user_id = user.id;
-
-    let dao = match Dao::new() {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    // 检查模板是否存在且属于当前用户
-    let templates = match dao.list_all::<Template>() {
-        Ok(templates) => templates,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+    let template = match dao.get::<Template>(path.into_inner()) {
+        Ok(Some(template)) => template,
+        Ok(None) => return not_found("Template not found"),
+        Err(e) => return internal_error("Database error", e),
     };
-
-    let template = match templates
-        .iter()
-        .find(|t| t.id == template_id && t.user_id == user_id)
-    {
-        Some(template) => template.clone(),
-        None => {
-            return HttpResponse::NotFound().json(JsonResult::<()>::error("Template not found"));
-        }
-    };
-
     match dao.delete(template) {
         Ok(_) => HttpResponse::Ok().json(JsonResult::success("Template deleted successfully")),
-        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-            "Failed to delete template: {:?}",
-            e
-        ))),
+        Err(e) => internal_error("Failed to delete template", e),
     }
 }
 
@@ -499,53 +352,39 @@ pub async fn handle_batch_delete_templates(
     req: web::Json<BatchDeleteTemplateRequest>,
     user: User,
 ) -> impl Responder {
-    let user_id = user.id;
-
-    if req.ids.is_empty() {
-        return HttpResponse::BadRequest()
-            .json(JsonResult::<()>::error("No template IDs provided"));
+    let mut ids = req.ids.clone();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return bad_request("No template IDs provided");
     }
 
-    let dao = match Dao::new() {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    // 获取所有模板并验证所有模板都属于当前用户
-    let templates = match dao.list_all::<Template>() {
-        Ok(templates) => templates,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+    let templates = match load_templates(&dao, |t| ids.binary_search(&t.id).is_ok()) {
+        Ok(list) => list,
+        Err(resp) => return resp,
     };
-
-    let user_templates: Vec<&Template> = templates
-        .iter()
-        .filter(|t| req.ids.contains(&t.id) && t.user_id == user_id)
-        .collect();
-
-    if user_templates.len() != req.ids.len() {
-        return HttpResponse::BadRequest().json(JsonResult::<()>::error(
-            "Some templates not found or not authorized",
-        ));
+    if templates.len() != ids.len() {
+        return bad_request("Some templates not found or not authorized");
     }
 
-    // 删除模板
-    let mut deleted_count = 0;
-    for template in &user_templates {
-        if dao.delete((*template).clone()).is_ok() {
-            deleted_count += 1;
+    let result = dao.transaction(|| -> Result<usize, Error> {
+        let mut deleted = 0;
+        for template in templates {
+            deleted += dao.delete(template)?;
         }
+        Ok(deleted)
+    });
+    match result {
+        Ok(deleted) => HttpResponse::Ok().json(JsonResult::success(format!(
+            "Successfully deleted {} templates",
+            deleted
+        ))),
+        Err(e) => internal_error("Failed to delete templates", e),
     }
-
-    HttpResponse::Ok().json(JsonResult::success(format!(
-        "Successfully deleted {} templates",
-        deleted_count
-    )))
 }
 
 // 搜索模板
@@ -553,66 +392,29 @@ pub async fn handle_search_templates(
     user: User,
     query: web::Query<HashMap<String, String>>,
 ) -> impl Responder {
-    let user_id = user.id;
-    let keyword = query.get("keyword").cloned().unwrap_or_default();
+    let keyword = query
+        .get("keyword")
+        .map(|k| k.trim().to_lowercase())
+        .unwrap_or_default();
     let bill_type = query.get("type");
 
-    let dao = match Dao::new() {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    let templates = match dao.list_all::<Template>() {
-        Ok(templates) => templates,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+    let templates = match load_templates(&dao, |t| {
+        let keyword_ok = keyword.is_empty()
+            || t.name.to_lowercase().contains(&keyword)
+            || t.description
+                .as_ref()
+                .is_some_and(|d| d.to_lowercase().contains(&keyword));
+        let type_ok = bill_type.is_none_or(|bt| t.bill_type == *bt);
+        keyword_ok && type_ok
+    }) {
+        Ok(list) => list,
+        Err(resp) => return resp,
     };
-
-    // 过滤用户的模板
-    let mut filtered_templates: Vec<Template> = templates
-        .into_iter()
-        .filter(|template| template.user_id == user_id)
-        .collect();
-
-    // 按关键词搜索
-    if !keyword.is_empty() {
-        filtered_templates = filtered_templates
-            .into_iter()
-            .filter(|t| {
-                t.name.to_lowercase().contains(&keyword.to_lowercase())
-                    || t.description
-                        .as_ref()
-                        .map(|d| d.to_lowercase().contains(&keyword.to_lowercase()))
-                        .unwrap_or(false)
-            })
-            .collect();
-    }
-
-    // 按类型过滤
-    if let Some(bill_type) = bill_type {
-        filtered_templates = filtered_templates
-            .into_iter()
-            .filter(|t| t.bill_type == *bill_type)
-            .collect();
-    }
-
-    // 获取关联数据
-    let template_responses = match populate_template_relations(&dao, filtered_templates) {
-        Ok(responses) => responses,
-        Err(e) => {
-            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-                "Failed to populate relations: {:?}",
-                e
-            )));
-        }
-    };
-
-    HttpResponse::Ok().json(JsonResult::success(template_responses))
+    HttpResponse::Ok().json(JsonResult::success(populate_template_relations(&dao, templates)))
 }
 
 // 按类型获取模板
@@ -620,91 +422,50 @@ pub async fn handle_get_templates_by_type(
     user: User,
     query: web::Query<HashMap<String, String>>,
 ) -> impl Responder {
-    let user_id = user.id;
     let bill_type = match query.get("type") {
-        Some(t) => t,
-        None => {
-            return HttpResponse::BadRequest()
-                .json(JsonResult::<()>::error("Bill type is required"));
-        }
+        Some(t) => t.clone(),
+        None => return bad_request("Bill type is required"),
     };
-
-    if !["expense", "income", "transfer"].contains(&bill_type.as_str()) {
-        return HttpResponse::BadRequest().json(JsonResult::<()>::error("Invalid bill type"));
+    if !BILL_TYPES.contains(&bill_type.as_str()) {
+        return bad_request("Invalid bill type");
     }
 
-    let dao = match Dao::new() {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    let templates = match dao.list_all::<Template>() {
-        Ok(templates) => templates,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
+    match load_templates(&dao, |t| t.bill_type == bill_type) {
+        Ok(list) => {
+            HttpResponse::Ok().json(JsonResult::success(populate_template_relations(&dao, list)))
         }
-    };
-
-    let filtered_templates: Vec<Template> = templates
-        .into_iter()
-        .filter(|template| template.user_id == user_id && template.bill_type == *bill_type)
-        .collect();
-
-    // 获取关联数据
-    let template_responses = match populate_template_relations(&dao, filtered_templates) {
-        Ok(responses) => responses,
-        Err(e) => {
-            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-                "Failed to populate relations: {:?}",
-                e
-            )));
-        }
-    };
-
-    HttpResponse::Ok().json(JsonResult::success(template_responses))
+        Err(resp) => resp,
+    }
 }
 
-// 填充模板关联数据的辅助函数
-fn populate_template_relations(
-    dao: &impl CommInterface,
-    templates: Vec<Template>,
-) -> Result<Vec<TemplateResponse>, lib_sql::traits::Error> {
-    // 获取所有分类和账户
-    let categories = dao.list_all::<Category>().unwrap_or_default();
-    let accounts = dao.list_all::<Account>().unwrap_or_default();
+// 填充模板关联数据（只使用当前用户的分类和账户）
+fn populate_template_relations(dao: &UserDao, templates: Vec<Template>) -> Vec<TemplateResponse> {
+    let categories = dao.all::<Category>().unwrap_or_default();
+    let accounts = dao.all::<Account>().unwrap_or_default();
+    let find_account = |id: Option<i32>| {
+        id.and_then(|id| accounts.iter().find(|a| a.id == id))
+            .map(|a| AccountInfo::from(a.clone()))
+    };
 
-    let mut responses = Vec::new();
-
-    for template in templates {
-        let mut response = TemplateResponse::from(template.clone());
-
-        // 填充分类信息
-        if let Some(category_id) = template.category_id {
-            if let Some(category) = categories.iter().find(|c| c.id == category_id) {
-                response.category = Some(CategoryInfo::from(category.clone()));
+    templates
+        .into_iter()
+        .map(|template| {
+            let category = template
+                .category_id
+                .and_then(|id| categories.iter().find(|c| c.id == id))
+                .map(|c| CategoryInfo::from(c.clone()));
+            let account = find_account(template.account_id);
+            let target_account = find_account(template.target_account_id);
+            TemplateResponse {
+                category,
+                account,
+                target_account,
+                ..TemplateResponse::from(template)
             }
-        }
-
-        // 填充账户信息
-        if let Some(account_id) = template.account_id {
-            if let Some(account) = accounts.iter().find(|a| a.id == account_id) {
-                response.account = Some(AccountInfo::from(account.clone()));
-            }
-        }
-
-        // 填充目标账户信息（转账类型）
-        if let Some(target_account_id) = template.target_account_id {
-            if let Some(target_account) = accounts.iter().find(|a| a.id == target_account_id) {
-                response.target_account = Some(AccountInfo::from(target_account.clone()));
-            }
-        }
-
-        responses.push(response);
-    }
-
-    Ok(responses)
+        })
+        .collect()
 }

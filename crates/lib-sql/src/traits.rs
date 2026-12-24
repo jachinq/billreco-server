@@ -11,6 +11,19 @@ pub enum Error {
     ArgError(String),
 }
 
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::ParseError => write!(f, "parse error"),
+            Error::SqlError(s) => write!(f, "sql error: {}", s),
+            Error::ConfigError(s) => write!(f, "config error: {}", s),
+            Error::ArgError(s) => write!(f, "argument error: {}", s),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
 /// 为每个表对应的结构体实现该 trait
 pub trait Table: Sized {
     /// 表的主键，如 "id"
@@ -21,6 +34,7 @@ pub trait Table: Sized {
 
     /// 表的字段，如:
     /// ```
+    /// # #[allow(dead_code)]
     /// fn columns() -> Vec<&'static str> {
     ///     vec!["id", "name"]
     /// }

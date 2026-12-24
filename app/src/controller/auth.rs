@@ -1,22 +1,32 @@
 // 用户相关接口
-#![allow(dead_code, unused_variables)]
 
 use actix_web::{HttpRequest, HttpResponse, Responder, web};
 use lib_date::Calendar;
 use serde::{Deserialize, Serialize};
 
-use crate::{JsonResult, middleware::auth::create_jwt, model::User, utils::auth::*};
-use lib_sql::{sources::Dao, traits::CommInterface};
+use crate::{
+    JsonResult,
+    controller::{bad_request, internal_error, not_found},
+    middleware::auth::{EXPIRE_SECS, bearer_token, jwt},
+    model::User,
+    utils::auth::*,
+};
+use lib_sql::{
+    SqliteConnection,
+    sources::Dao,
+    traits::{CommInterface, Error},
+    utils::{Operator, Search},
+};
 
-// 结构体
-#[derive(Debug, Deserialize)]
-pub struct VerifyTokenRequest();
+/// 密码最小长度
+const MIN_PASSWORD_LEN: usize = 6;
 
 // 登录请求结构体
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+    #[serde(default)]
     pub remember: bool,
 }
 
@@ -39,6 +49,7 @@ pub struct ChangePasswordRequest {
 // 重置密码请求结构体
 #[derive(Debug, Deserialize)]
 pub struct ResetPasswordRequest {
+    #[allow(dead_code)]
     pub email: String,
 }
 
@@ -77,243 +88,185 @@ impl From<User> for UserResponse {
     }
 }
 
+/// 按字段查找单个用户
+fn find_user(dao: &Dao<SqliteConnection>, key: &str, value: impl lib_sql::utils::IntoValue) -> Result<Option<User>, Error> {
+    let mut search = Search::new();
+    search.matcher.and(key, Operator::Eq, value);
+    search.start = 0;
+    search.limit = 1;
+    Ok(dao.list::<User>(&mut search)?.into_iter().next())
+}
+
+fn issue_token(user_id: i32, remember: bool) -> Result<String, HttpResponse> {
+    jwt()
+        .issue(user_id, remember, Calendar::now().timestamp())
+        .map_err(|e| internal_error("Failed to issue token", e))
+}
+
 // 1.1 用户登录
 pub async fn handle_login(req: web::Json<LoginRequest>) -> impl Responder {
     let dao = match Dao::new() {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
     };
 
-    // 查找用户
-    let users = match dao.list_all::<User>() {
-        Ok(users) => users,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+    let user = match find_user(&dao, "username", req.username.trim()) {
+        Ok(user) => user,
+        Err(e) => return internal_error("Database error", e),
     };
 
-    let user = users.iter().find(|u| u.username == req.username);
-    if user.is_none() {
-        return HttpResponse::InternalServerError()
-            .json(JsonResult::<()>::error("Invalid username"));
+    // 用户不存在与密码错误返回相同的信息，避免枚举用户名
+    let invalid = || {
+        HttpResponse::Unauthorized().json(JsonResult::<()>::error("Invalid username or password"))
+    };
+    let mut user = match user {
+        Some(user) => user,
+        None => return invalid(),
+    };
+
+    match verify_password(&req.password, &user.password) {
+        PasswordCheck::Invalid => return invalid(),
+        PasswordCheck::Valid => {}
+        PasswordCheck::ValidNeedsRehash => {
+            // 旧的 MD5 哈希，登录成功后升级为 argon2
+            user.password = hash_password(&req.password);
+            if let Err(e) = dao.set(user.clone()) {
+                lib_log::log::log_err(&format!("upgrade password hash failed: {:?}", e));
+            }
+        }
     }
 
-    let user = user.unwrap();
-
-    // 验证密码
-    if !verify_password(&req.password, &user.password) {
-        return HttpResponse::InternalServerError()
-            .json(JsonResult::<()>::error("Invalid password"));
-    }
-
-    // 生成 token 并返回用户信息
-    let token = create_jwt(&user.id, req.remember);
-    let response = LoginResponse {
-        user: UserResponse::from(user.clone()),
+    let token = match issue_token(user.id, req.remember) {
+        Ok(token) => token,
+        Err(resp) => return resp,
+    };
+    HttpResponse::Ok().json(JsonResult::success(LoginResponse {
+        user: UserResponse::from(user),
         token,
-    };
-
-    HttpResponse::Ok().json(JsonResult::success(response))
+    }))
 }
 
 // 1.2 用户注册
 pub async fn handle_register(req: web::Json<RegisterRequest>) -> impl Responder {
-    // 验证密码一致性
+    let username = req.username.trim();
+    let email = req.email.trim();
+    if username.is_empty() {
+        return bad_request("Username is required");
+    }
+    if req.password.chars().count() < MIN_PASSWORD_LEN {
+        return bad_request("Password must be at least 6 characters");
+    }
     if req.password != req.confirm_password {
-        return HttpResponse::BadRequest().json(JsonResult::<()>::error("Passwords do not match"));
+        return bad_request("Passwords do not match");
     }
 
     let dao = match Dao::new() {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
     };
 
-    // 检查用户名是否已存在
-    let users = match dao.list_all::<User>() {
-        Ok(users) => users,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
+    let result = dao.transaction(|| -> Result<Result<User, HttpResponse>, Error> {
+        if find_user(&dao, "username", username)?.is_some() {
+            return Ok(Err(HttpResponse::Conflict()
+                .json(JsonResult::<()>::error("Username already exists"))));
         }
+        if !email.is_empty() && find_user(&dao, "email", email)?.is_some() {
+            return Ok(Err(HttpResponse::Conflict()
+                .json(JsonResult::<()>::error("Email already exists"))));
+        }
+
+        let mut new_user = User {
+            id: 0,
+            username: username.to_string(),
+            password: hash_password(&req.password),
+            email: email.to_string(),
+            created_at: Calendar::now().timestamp() as i32,
+        };
+        dao.add(new_user.clone())?;
+        new_user.id = dao.last_insert_id()? as i32;
+        Ok(Ok(new_user))
+    });
+
+    let new_user = match result {
+        Ok(Ok(user)) => user,
+        Ok(Err(resp)) => return resp,
+        Err(e) => return internal_error("Failed to create user", e),
     };
 
-    if users.iter().any(|u| u.username == req.username) {
-        return HttpResponse::Conflict().json(JsonResult::<()>::error("Username already exists"));
-    }
-
-    if users.iter().any(|u| u.email == req.email) {
-        return HttpResponse::Conflict().json(JsonResult::<()>::error("Email already exists"));
-    }
-
-    // 创建新用户
-    let mut new_user = User {
-        id: 0, // 数据库会自动生成
-        username: req.username.clone(),
-        password: hash_password(&req.password),
-        email: req.email.clone(),
-        created_at: Calendar::now().timestamp() as i32,
+    let token = match issue_token(new_user.id, false) {
+        Ok(token) => token,
+        Err(resp) => return resp,
     };
-
-    match dao.add(new_user.clone()) {
-        Ok(_) => {
-            // 获取新创建的用户 ID
-            let users = dao.list_all::<User>().unwrap_or_default();
-            if let Some(user) = users.iter().find(|u| u.username == req.username) {
-                new_user.id = user.id;
-            }
-
-            let token = generate_token(new_user.id);
-            let response = LoginResponse {
-                user: UserResponse::from(new_user),
-                token,
-            };
-
-            HttpResponse::Ok().json(JsonResult::success(response))
-        }
-        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-            "Failed to create user: {:?}",
-            e
-        ))),
-    }
+    HttpResponse::Ok().json(JsonResult::success(LoginResponse {
+        user: UserResponse::from(new_user),
+        token,
+    }))
 }
 
 // 1.3 获取当前用户信息
 pub async fn handle_me(user: User) -> impl Responder {
-    // 从中间件中获取当前用户 ID
-    let user_id = user.id;
-
     let dao = match Dao::new() {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
     };
 
-    let result = dao.list_all::<User>();
-    match result {
-        Ok(list) => {
-            // 使用从 token 中解析出来的用户 ID
-            let user = list.iter().find(|u| u.id == user_id);
-            if user.is_none() {
-                return HttpResponse::NotFound().json(JsonResult::<()>::error("User not found"));
-            }
-            let user = user.unwrap().clone();
-            let user_response = UserResponse::from(user);
-            HttpResponse::Ok().json(JsonResult::success(user_response))
-        }
-        Err(e) => HttpResponse::InternalServerError()
-            .json(JsonResult::<()>::error(&format!("Database error: {:?}", e))),
+    match find_user(&dao, "id", user.id) {
+        Ok(Some(user)) => HttpResponse::Ok().json(JsonResult::success(UserResponse::from(user))),
+        Ok(None) => not_found("User not found"),
+        Err(e) => internal_error("Database error", e),
     }
 }
 
 // 1.4 用户登出
 pub async fn handle_logout() -> impl Responder {
-    // 简单实现，只返回成功消息，实际应将 token 加入黑名单
+    // 无状态 JWT：由客户端丢弃 token
     HttpResponse::Ok().json(JsonResult::<()>::default())
 }
 
 // 1.5 刷新 Token
-pub async fn handle_refresh(user: User) -> impl Responder {
-    // 生成新的 token
-    let token = generate_token(user.id);
-    HttpResponse::Ok().json(JsonResult::success(TokenResponse { token }))
+pub async fn handle_refresh(req: HttpRequest) -> impl Responder {
+    let claims = match bearer_token(&req).map(|t| jwt().verify(t)) {
+        Some(Ok(claims)) => claims,
+        _ => {
+            return HttpResponse::Unauthorized()
+                .json(JsonResult::<()>::error("Invalid Authorization"));
+        }
+    };
+    // 保持原 token 的有效期类型（普通 / 记住我）
+    let remember = claims.exp - claims.iat > EXPIRE_SECS;
+    match issue_token(claims.id, remember) {
+        Ok(token) => HttpResponse::Ok().json(JsonResult::success(TokenResponse { token })),
+        Err(resp) => resp,
+    }
 }
 
 // 1.6 验证 Token
 pub async fn handle_verify(req: HttpRequest) -> impl Responder {
-    // 从 header 中获取 token，Authorization: Bearer <token>
-    let auth_header = match req.headers().get("Authorization") {
-        Some(header) => header,
+    let token = match bearer_token(&req) {
+        Some(token) => token,
         None => {
             return HttpResponse::Unauthorized()
                 .json(JsonResult::<()>::error("Missing Authorization header"));
         }
     };
-
-    let auth_str = match auth_header.to_str() {
-        Ok(str) => str,
+    let claims = match jwt().verify(token) {
+        Ok(claims) => claims,
         Err(_) => {
-            return HttpResponse::Unauthorized()
-                .json(JsonResult::<()>::error("Invalid Authorization header"));
+            return HttpResponse::Unauthorized().json(JsonResult::<()>::error("Invalid token"));
         }
     };
 
-    // 检查是否以 "Bearer " 开头
-    if !auth_str.starts_with("Bearer ") {
-        return HttpResponse::Unauthorized()
-            .json(JsonResult::<()>::error("Invalid Authorization format"));
-    }
-
-    // 提取 token
-    let token = auth_str.strip_prefix("Bearer ").unwrap();
-
-    // 验证 token 格式（应该是 user_id-timestamp 格式）
-    let parts: Vec<&str> = token.split('-').collect();
-    if parts.len() != 2 {
-        return HttpResponse::Unauthorized().json(JsonResult::<()>::error("Invalid token format"));
-    }
-
-    // 解析用户 ID
-    let user_id = match parts[0].parse::<i32>() {
-        Ok(id) => id,
-        Err(_) => {
-            return HttpResponse::Unauthorized()
-                .json(JsonResult::<()>::error("Invalid user ID in token"));
-        }
-    };
-
-    // 解析时间戳
-    let timestamp = match parts[1].parse::<i64>() {
-        Ok(ts) => ts,
-        Err(_) => {
-            return HttpResponse::Unauthorized()
-                .json(JsonResult::<()>::error("Invalid timestamp in token"));
-        }
-    };
-
-    // 检查 token 是否过期（这里设置24小时过期）
-    let current_timestamp = Calendar::now().timestamp();
-    let token_age = current_timestamp - timestamp;
-    if token_age > 24 * 60 * 60 {
-        // 24小时
-        return HttpResponse::Unauthorized().json(JsonResult::<()>::error("Token expired"));
-    }
-
-    // 验证用户是否存在
     let dao = match Dao::new() {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
     };
-
-    let users = match dao.list_all::<User>() {
-        Ok(users) => users,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
-    };
-
-    let user = users.iter().find(|u| u.id == user_id);
-    if user.is_none() {
-        return HttpResponse::Unauthorized().json(JsonResult::<()>::error("Invalid user"));
+    match find_user(&dao, "id", claims.id) {
+        Ok(Some(_)) => HttpResponse::Ok().json(JsonResult::success(TokenResponse {
+            token: token.to_string(),
+        })),
+        Ok(None) => HttpResponse::Unauthorized().json(JsonResult::<()>::error("Invalid user")),
+        Err(e) => internal_error("Database error", e),
     }
-
-    // Token 验证成功，返回原 token（或生成新的 token）
-    let response = TokenResponse {
-        token: token.to_string(),
-    };
-    HttpResponse::Ok().json(JsonResult::success(response))
 }
 
 // 1.7 修改密码
@@ -321,50 +274,34 @@ pub async fn handle_change_password(
     req: web::Json<ChangePasswordRequest>,
     user: User,
 ) -> impl Responder {
+    if req.new_password.chars().count() < MIN_PASSWORD_LEN {
+        return bad_request("Password must be at least 6 characters");
+    }
+
     let dao = match Dao::new() {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
     };
 
-    // 获取当前用户
-    let users = match dao.list_all::<User>() {
-        Ok(users) => users,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+    let mut stored = match find_user(&dao, "id", user.id) {
+        Ok(Some(user)) => user,
+        Ok(None) => return not_found("User not found"),
+        Err(e) => return internal_error("Database error", e),
     };
 
-    let user = users.iter().find(|u| u.id == user.id);
-    if user.is_none() {
-        return HttpResponse::NotFound().json(JsonResult::<()>::error("User not found"));
+    if verify_password(&req.old_password, &stored.password) == PasswordCheck::Invalid {
+        return bad_request("旧密码不正确");
     }
 
-    let user = user.unwrap();
-
-    // 验证旧密码
-    if !verify_password(&req.old_password, &user.password) {
-        return HttpResponse::InternalServerError().json(JsonResult::<()>::error("旧密码不正确"));
-    }
-
-    // 更新密码
-    let mut updated_user = user.clone();
-    updated_user.password = hash_password(&req.new_password);
-
-    match dao.set(updated_user.clone()) {
+    stored.password = hash_password(&req.new_password);
+    match dao.set(stored) {
         Ok(_) => HttpResponse::Ok().json(JsonResult::<()>::default()),
-        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-            "Failed to update password: {:?}",
-            e
-        ))),
+        Err(e) => internal_error("Failed to update password", e),
     }
 }
 
 // 1.8 重置密码
-pub async fn handle_reset_password(req: web::Json<ResetPasswordRequest>) -> impl Responder {
+pub async fn handle_reset_password(_req: web::Json<ResetPasswordRequest>) -> impl Responder {
     // 简单实现，只返回成功消息，实际应发送邮件等
     HttpResponse::Ok().json(JsonResult::<()>::default())
 }

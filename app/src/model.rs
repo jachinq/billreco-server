@@ -1,4 +1,3 @@
-use lib_json::types::Type;
 use lib_sql::{
     SqliteConnection,
     sources::Dao,
@@ -7,7 +6,7 @@ use lib_sql::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::utils::auth::init_user;
+use crate::utils::auth::hash_password;
 
 pub fn init() -> Result<(), lib_sql::traits::Error> {
     let dao = Dao::new()?;
@@ -24,24 +23,42 @@ fn init_table(dao: &Dao<SqliteConnection>) -> Result<(), lib_sql::traits::Error>
     dao.create_table(&init_table_category())?;
     dao.create_table(&init_table_bill())?;
     dao.create_table(&init_table_template())?;
+    for sql in init_indexes() {
+        dao.create_table(sql)?;
+    }
     Ok(())
+}
+
+// 常用查询的索引
+fn init_indexes() -> [&'static str; 7] {
+    [
+        "CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)",
+        "CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)",
+        "CREATE INDEX IF NOT EXISTS idx_accounts_user ON accounts(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_categories_user ON categories(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_bills_user_date ON bills(user_id, date)",
+        "CREATE INDEX IF NOT EXISTS idx_templates_user ON templates(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_account_record_account_date ON account_record(account_id, date)",
+    ]
 }
 
 // 定义 init_data 函数，用于初始化默认的用户
 fn init_data(dao: &Dao<SqliteConnection>) -> Result<(), lib_sql::traits::Error> {
-    let user = init_user();
+    let username = "demo";
     let mut search = Search::default();
-    search.matcher.and(
-        "username",
-        Operator::Eq,
-        Type::String(user.username.to_string()),
-    );
+    search.matcher.and("username", Operator::Eq, username);
     let users = dao.list::<User>(&mut search)?;
-    if users.len() > 0 {
+    if !users.is_empty() {
         return Ok(());
     }
 
-    dao.add(user)?;
+    dao.add(User {
+        id: 0,
+        username: username.to_string(),
+        password: hash_password("demo123"),
+        email: String::new(),
+        created_at: lib_date::Calendar::now().timestamp() as i32,
+    })?;
     Ok(())
 }
 
@@ -79,11 +96,11 @@ impl Table for User {
 
     fn from_json_object(v: &lib_json::object::JsonObject) -> Result<Self, lib_sql::traits::Error> {
         let mut user = Self::default();
-        user.id = v.get_i32("id").unwrap();
-        user.username = v.get_str("username").unwrap().to_string();
-        user.password = v.get_str("password").unwrap().to_string();
-        user.email = v.get_str("email").unwrap().to_string();
-        user.created_at = v.get_i32("created_at").unwrap();
+        user.id = v.get_i32("id").unwrap_or(0);
+        user.username = v.get_str("username").unwrap_or("").to_string();
+        user.password = v.get_str("password").unwrap_or("").to_string();
+        user.email = v.get_str("email").unwrap_or("").to_string();
+        user.created_at = v.get_i32("created_at").unwrap_or(0);
         Ok(user)
     }
 

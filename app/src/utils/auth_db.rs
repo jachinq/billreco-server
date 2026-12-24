@@ -1,13 +1,14 @@
 use lib_sql::{
+    SqliteConnection,
     sources::Dao,
     traits::{CommInterface, Error, Table},
-    utils::{Operator, Search},
+    utils::{Matcher, Operator, Search},
 };
 
-// 封装一个数据库操作类，默认对操作带上用户id
+/// 封装一个数据库操作类，所有读写都限定在当前用户（user_id）的数据范围内
 pub struct UserDao {
     user_id: i32,
-    dao: Dao<lib_sql::SqliteConnection>,
+    dao: Dao<SqliteConnection>,
 }
 
 impl UserDao {
@@ -15,42 +16,58 @@ impl UserDao {
         if user_id <= 0 {
             return Err(Error::ArgError("Invalid user id".to_string()));
         }
-
-        let dao = match Dao::new() {
-            Ok(dao) => dao,
-            Err(e) => return Err(e),
-        };
-        Ok(UserDao { user_id, dao })
+        Ok(UserDao {
+            user_id,
+            dao: Dao::new()?,
+        })
     }
 
-    // 获取用户ID
-    pub fn get_user_id(&self) -> i32 {
-        self.user_id
+    fn owner(&self) -> Matcher {
+        let mut matcher = Matcher::new();
+        matcher.and("user_id", Operator::Eq, self.user_id);
+        matcher
     }
 
     // 返回当前用户对应的全部数据
     pub fn all<T: Table>(&self) -> Result<Vec<T>, Error> {
-        self.list_with_key(&mut Search::new(), "user_id")
+        self.search(&mut Search::new())
     }
 
     // 根据指定条件，返回当前用户对应的筛选数据
     pub fn search<T: Table>(&self, search: &mut Search) -> Result<Vec<T>, Error> {
-        self.list_with_key(search, "user_id")
-    }
-
-    
-    pub fn list_with_key<T: Table>(&self, search: &mut Search, user_key: &str) -> Result<Vec<T>, Error> {
-        search.matcher.and(user_key, Operator::Eq, self.user_id);
+        search.matcher.and("user_id", Operator::Eq, self.user_id);
         self.dao.list(search)
     }
 
-    pub fn add<T: Table>(&self, item: T) -> Result<usize, Error> {
-        self.dao.add(item)
+    /// 按主键获取当前用户的一条数据，不存在或不属于当前用户时返回 None
+    pub fn get<T: Table>(&self, id: i32) -> Result<Option<T>, Error> {
+        let mut search = Search::new();
+        search.matcher.and(T::id(), Operator::Eq, id);
+        Ok(self.search::<T>(&mut search)?.into_iter().next())
     }
+
+    /// 新增数据，返回新记录的自增 id
+    pub fn add<T: Table>(&self, item: T) -> Result<i32, Error> {
+        self.dao.add(item)?;
+        Ok(self.dao.last_insert_id()? as i32)
+    }
+
+    /// 修改数据，仅当记录属于当前用户时生效，返回受影响行数
     pub fn set<T: Table>(&self, item: T) -> Result<usize, Error> {
-        self.dao.set(item)
+        self.dao.set_where(item, &self.owner())
     }
+
+    /// 删除数据，仅当记录属于当前用户时生效，返回受影响行数
     pub fn delete<T: Table>(&self, item: T) -> Result<usize, Error> {
-        self.dao.delete(item)
+        self.dao.delete_where(item, &self.owner())
+    }
+
+    /// 在事务中执行：闭包返回 Ok 提交，返回 Err 回滚
+    pub fn transaction<R, E, F>(&self, f: F) -> Result<R, E>
+    where
+        F: FnOnce() -> Result<R, E>,
+        E: From<Error>,
+    {
+        self.dao.transaction(f)
     }
 }

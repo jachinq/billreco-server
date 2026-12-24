@@ -1,31 +1,47 @@
-use std::{thread, time::Duration};
+use std::{panic, thread, time::Duration};
 
 use lib_date::Calendar;
 use lib_log::log;
-use lib_sql::{SqliteConnection, sources::Dao, traits::CommInterface};
+use lib_sql::{
+    SqliteConnection,
+    sources::Dao,
+    traits::CommInterface,
+    utils::{Operator, Search},
+};
 
 use crate::model::{Account, AccountRecord};
 
-static DEBUG: bool = false;
-static DATE: &str = "2025-10-01 00:12:30";
-pub fn start() {
-    // 启动后台线程，每天凌晨0点执行一次
-    thread::spawn(move || {
-        loop {
-            // 获取当前时间
-            let now = if DEBUG {
-                Calendar::from_datetime_str(DATE)
-            } else {
-                Calendar::now()
-            };
+/// 每月 1 号 0 点之后延迟多少秒执行
+const RUN_DELAY_SECS: i64 = 5 * 60;
+/// 最长休眠时间，定期醒来重新校准，避免系统时间调整导致错过执行
+const MAX_SLEEP_SECS: i64 = 60 * 60;
 
-            // 判断是否为1号0点
-            if now.day() == 1 && now.hour() == 0 {
-                start_task();
+/// 下一次执行时间：下个月 1 号 00:05
+fn next_run_after(now: &Calendar) -> i64 {
+    now.months_beg(1).timestamp() + RUN_DELAY_SECS
+}
+
+/// 启动后台线程，每月 1 号记录一次所有账户的余额快照
+pub fn start() {
+    thread::spawn(move || {
+        let now = Calendar::now();
+        // 若恰好在 1 号启动，立即补跑一次（任务本身是幂等的）
+        let mut next_run = if now.day() == 1 {
+            now.timestamp()
+        } else {
+            next_run_after(&now)
+        };
+
+        loop {
+            let now = Calendar::now();
+            if now.timestamp() >= next_run {
+                if panic::catch_unwind(start_task).is_err() {
+                    log::log_err("account job; task panicked");
+                }
+                next_run = next_run_after(&now);
             }
-            // 休眠一小时
-            thread::sleep(Duration::from_secs(60 * 60));
-            log::log_info("account job; sleep one hour.");
+            let wait = (next_run - Calendar::now().timestamp()).clamp(1, MAX_SLEEP_SECS);
+            thread::sleep(Duration::from_secs(wait as u64));
         }
     });
 }
@@ -41,54 +57,47 @@ fn start_task() {
         }
     };
 
-    // 获取所有资产信息
-    let accounts = get_all_account(&dao);
-
-    if accounts.is_empty() {
-        log::log_info("account job; no account.");
-        return;
-    }
-    // 记录当前数据
-    for account in accounts {
-        let mut entity = AccountRecord::from(&account);
-        if DEBUG {
-            entity.date = Calendar::from_datetime_str(DATE)
-                .days_beg(-1)
-                .format_date()
-                .to_string();
-            log::log_debug(&format!("DEBUG account job; add record: {:?}", entity));
-            continue;
+    let accounts: Vec<Account> = match dao.list_all() {
+        Ok(list) => list,
+        Err(e) => {
+            log::log_err(&format!("account job; list all error: {:?}", e));
+            return;
         }
-        match dao.add(entity.clone()) {
-            Ok(size) => log::log_info(&format!(
-                "account job; add record size: {}, {:?}",
-                size, entity
-            )),
-            Err(e) => log::log_err(&format!(
-                "account job; add record error: {:?}, {:?}",
-                e, entity
-            )),
+    };
+
+    for account in accounts {
+        let entity = AccountRecord::from(&account);
+        match record_exists(&dao, &entity) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                log::log_err(&format!("account job; check record error: {:?}, {:?}", e, entity));
+                continue;
+            }
+        }
+        if let Err(e) = dao.add(entity.clone()) {
+            log::log_err(&format!("account job; add record error: {:?}, {:?}", e, entity));
         }
     }
 
     log::log_info("account job end.");
 }
 
-fn get_all_account(dao: &Dao<SqliteConnection>) -> Vec<Account> {
-    let list: Vec<Account> = match dao.list_all() {
-        Ok(list) => list,
-        Err(e) => {
-            log::log_err(&format!("account job; list all error: {:?}", e));
-            return vec![];
-        }
-    };
-    list
+/// 同一账户同一日期的快照已存在（保证任务可重复执行）
+fn record_exists(
+    dao: &Dao<SqliteConnection>,
+    record: &AccountRecord,
+) -> Result<bool, lib_sql::traits::Error> {
+    let mut search = Search::new();
+    search.matcher.and("account_id", Operator::Eq, record.account_id);
+    search.matcher.and("date", Operator::Eq, record.date.as_str());
+    Ok(!dao.list::<AccountRecord>(&mut search)?.is_empty())
 }
 
 impl From<&Account> for AccountRecord {
     fn from(value: &Account) -> Self {
         Self {
-            id: value.id,
+            id: 0,
             user_id: value.user_id,
             account_id: value.id,
             name: value.name.to_string(),

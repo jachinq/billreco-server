@@ -1,5 +1,4 @@
 // 账单相关接口
-#![allow(dead_code, unused_variables)]
 
 use std::collections::HashMap;
 
@@ -10,10 +9,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     JsonResult,
+    controller::{bad_request, internal_error, not_found, parse_pagination},
     model::{Account, Bill, Category, User},
-    utils::auth_db::UserDao,
+    utils::{
+        auth_db::UserDao,
+        balance::{BILL_TYPES, BalanceOperation, apply_bill},
+    },
 };
-use lib_sql::utils::{Matcher, Operator, Search};
+use lib_sql::{
+    traits::Error,
+    utils::{Matcher, Operator, Search},
+};
 
 // 创建账单请求结构体
 #[derive(Debug, Deserialize)]
@@ -90,13 +96,6 @@ pub struct AccountInfo {
     pub account_type: String,
 }
 
-// 分页响应结构体
-#[derive(Debug, Serialize)]
-pub struct PaginatedBillResponse {
-    pub list: Vec<BillResponse>,
-    pub total: i64,
-}
-
 // 搜索统计响应结构体
 #[derive(Debug, Serialize)]
 pub struct SearchStatsResponse {
@@ -136,107 +135,73 @@ impl From<Category> for CategoryInfo {
     }
 }
 
-// 账户余额变动操作枚举
-#[derive(Debug, Clone)]
-pub enum BalanceOperation {
-    Apply,  // 应用账单对账户余额的影响
-    Revert, // 回滚账单对账户余额的影响
+/// 账单写操作中的错误
+#[derive(Debug)]
+enum BillError {
+    /// 参数或业务规则不合法
+    Invalid(String),
+    /// 账单不存在
+    NotFound,
+    /// 数据库错误
+    Db(Error),
 }
 
-// 更新账户余额的公共方法
-fn update_account_balance(
+impl From<Error> for BillError {
+    fn from(e: Error) -> Self {
+        BillError::Db(e)
+    }
+}
+
+impl BillError {
+    fn into_response(self, context: &str) -> HttpResponse {
+        match self {
+            BillError::Invalid(msg) => bad_request(&msg),
+            BillError::NotFound => not_found("Bill not found"),
+            BillError::Db(e) => internal_error(context, e),
+        }
+    }
+}
+
+/// 计算账单对余额的影响并保存变化的账户（需在事务中调用）
+fn apply_and_save(
     dao: &UserDao,
     bill: &Bill,
-    accounts: &mut Vec<Account>,
-    operation: BalanceOperation,
-) -> Result<(), String> {
+    accounts: &mut [Account],
+    op: BalanceOperation,
+) -> Result<(), BillError> {
+    let changed = apply_bill(bill, accounts, op).map_err(BillError::Invalid)?;
     let now = Calendar::now().timestamp() as i32;
-
-    // 根据操作类型确定金额的正负
-    let amount_factor = match operation {
-        BalanceOperation::Apply => 1.0,
-        BalanceOperation::Revert => -1.0,
-    };
-
-    // 获取影响的账户 ID
-    let main_account_id = bill.account_id;
-    let target_account_id = if bill.bill_type == "transfer" {
-        if bill.target_account_id.is_none() {
-            return Err("Transfer requires target account".to_string());
-        }
-        bill.target_account_id
-    } else {
-        None
-    };
-
-    // 验证账户是否存在
-    let main_account_exists = accounts.iter().any(|a| a.id == main_account_id);
-    if !main_account_exists {
-        return Err("Account not found".to_string());
+    for account in accounts.iter_mut().filter(|a| changed.contains(&a.id)) {
+        account.updated_at = now;
+        dao.set(account.clone())?;
     }
-
-    if let Some(target_id) = target_account_id {
-        let target_account_exists = accounts.iter().any(|a| a.id == target_id);
-        if !target_account_exists {
-            return Err("Target account not found".to_string());
-        }
-    }
-
-    // 允许透支账户
-    // 验证账户余额（仅在应用操作且是支出或转账时检查）
-    // if matches!(operation, BalanceOperation::Apply)
-    //     && (bill.bill_type == "expense" || bill.bill_type == "transfer")
-    // {
-    //     let main_account = accounts.iter().find(|a| a.id == main_account_id).unwrap();
-    //     if main_account.balance < bill.amount {
-    //         return Err("Insufficient balance".to_string());
-    //     }
-    // }
-
-    // 批量更新账户余额
-    for account in accounts.iter_mut() {
-        let mut updated = false;
-
-        if account.id == main_account_id {
-            match bill.bill_type.as_str() {
-                "income" => {
-                    // 收入：增加主账户余额
-                    account.balance += bill.amount * amount_factor;
-                    account.updated_at = now;
-                    updated = true;
-                }
-                "expense" => {
-                    // 支出：减少主账户余额
-                    account.balance -= bill.amount * amount_factor;
-                    account.updated_at = now;
-                    updated = true;
-                }
-                "transfer" => {
-                    // 转账：减少主账户余额
-                    account.balance -= bill.amount * amount_factor;
-                    account.updated_at = now;
-                    updated = true;
-                }
-                _ => {
-                    return Err("Invalid bill type".to_string());
-                }
-            }
-        } else if bill.bill_type == "transfer" && Some(account.id) == target_account_id {
-            // 转账：增加目标账户余额
-            account.balance += bill.amount * amount_factor;
-            account.updated_at = now;
-            updated = true;
-        }
-
-        // 保存更新的账户
-        if updated {
-            if let Err(e) = dao.set(account.clone()) {
-                return Err(format!("Failed to update account balance: {:?}", e));
-            }
-        }
-    }
-
     Ok(())
+}
+
+/// 校验账单字段：类型、金额、分类归属；非转账账单清空目标账户
+fn validate_bill(dao: &UserDao, bill: &mut Bill) -> Result<(), BillError> {
+    if !BILL_TYPES.contains(&bill.bill_type.as_str()) {
+        return Err(BillError::Invalid("Invalid bill type".to_string()));
+    }
+    if !bill.amount.is_finite() || bill.amount <= 0.0 {
+        return Err(BillError::Invalid("Amount must be greater than 0".to_string()));
+    }
+    if let Some(category_id) = bill.category_id
+        && dao.get::<Category>(category_id)?.is_none()
+    {
+        return Err(BillError::Invalid("Category not found".to_string()));
+    }
+    if bill.bill_type != "transfer" {
+        bill.target_account_id = None;
+    }
+    Ok(())
+}
+
+/// 严格解析账单日期，统一格式化为 YYYY-MM-DD HH:MM:SS
+fn normalize_date(date: &str) -> Result<String, BillError> {
+    Calendar::parse_datetime(date)
+        .map(|c| c.format_datetime())
+        .ok_or_else(|| BillError::Invalid(format!("Invalid date format {}", date)))
 }
 
 // 构建完整的账单响应（包含关联数据）
@@ -246,16 +211,12 @@ pub fn build_bill_response(
     categories: &[Category],
 ) -> BillResponse {
     let account = accounts.iter().find(|a| a.id == bill.account_id);
-    let category = if let Some(category_id) = bill.category_id {
-        categories.iter().find(|c| c.id == category_id)
-    } else {
-        None
-    };
-    let target_account = if let Some(target_id) = bill.target_account_id {
-        accounts.iter().find(|a| a.id == target_id)
-    } else {
-        None
-    };
+    let category = bill
+        .category_id
+        .and_then(|id| categories.iter().find(|c| c.id == id));
+    let target_account = bill
+        .target_account_id
+        .and_then(|id| accounts.iter().find(|a| a.id == id));
 
     BillResponse {
         id: bill.id,
@@ -274,222 +235,146 @@ pub fn build_bill_response(
     }
 }
 
-// 构建搜索条件
-fn build_search(query: &std::collections::HashMap<String, String>, user: &User) -> Option<Search> {
+/// 用当前用户的账户和分类构建单条账单响应
+fn bill_response(dao: &UserDao, bill: Bill) -> HttpResponse {
+    let accounts = dao.all::<Account>().unwrap_or_default();
+    let categories = dao.all::<Category>().unwrap_or_default();
+    HttpResponse::Ok().json(JsonResult::success(build_bill_response(
+        bill,
+        &accounts,
+        &categories,
+    )))
+}
+
+/// 结束日期只给到天（YYYY-MM-DD）时，补全为当天最后一秒，避免漏掉当天的账单
+pub(crate) fn end_of_day(date: &str) -> String {
+    if date.trim().len() == 10 {
+        format!("{} 23:59:59", date.trim())
+    } else {
+        date.trim().to_string()
+    }
+}
+
+// 构建搜索条件（user_id 由 UserDao 追加）
+fn build_search(query: &HashMap<String, String>, dao: &UserDao) -> Result<Search, Error> {
     let mut search = Search::default();
     if let Some(bill_type) = query.get("bill_type") {
-        search.matcher.and_str("bill_type", Operator::Eq, bill_type);
+        search.matcher.and("bill_type", Operator::Eq, bill_type);
     }
 
-    if let Some(category_id_str) = query.get("categoryId") {
-        if let Ok(category_id) = category_id_str.parse::<i32>() {
-            let dao = match UserDao::new(user.id) {
-                Ok(dao) => dao,
-                Err(e) => return None,
-            };
+    let needs_categories = query.contains_key("categoryId")
+        || query.get("keyword").is_some_and(|k| !k.trim().is_empty());
+    let categories = if needs_categories {
+        dao.all::<Category>()?
+    } else {
+        vec![]
+    };
 
-            // 获取子分类
-            let mut sub_categories = dao
-                .all::<Category>()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|c| c.parent_id == Some(category_id))
-                .map(|c| c.id.to_string())
-                .collect::<Vec<_>>();
-            sub_categories.push(category_id.to_string());
-
-            search
-                .matcher
-                .and("category_id", Operator::In, sub_categories.join(","));
-        }
+    if let Some(category_id) = query.get("categoryId").and_then(|s| s.parse::<i32>().ok()) {
+        // 包含子分类
+        let mut ids: Vec<i32> = categories
+            .iter()
+            .filter(|c| c.parent_id == Some(category_id))
+            .map(|c| c.id)
+            .collect();
+        ids.push(category_id);
+        search.matcher.and_in("category_id", ids);
     }
 
-    if let Some(account_id_str) = query.get("accountId") {
-        if let Ok(account_id) = account_id_str.parse::<i32>() {
-            let mut matcher = Matcher::new();
-            matcher.or("account_id", Operator::Eq, account_id);
-            matcher.or("target_account_id", Operator::Eq, account_id);
-            search.matcher.and_matcher(matcher);
-        }
+    if let Some(account_id) = query.get("accountId").and_then(|s| s.parse::<i32>().ok()) {
+        let mut matcher = Matcher::new();
+        matcher.or("account_id", Operator::Eq, account_id);
+        matcher.or("target_account_id", Operator::Eq, account_id);
+        search.matcher.and_matcher(matcher);
     }
 
-    if let Some(keyword) = query.get("keyword") {
-        if !keyword.trim().is_empty() {
-            let mut matcher = Matcher::new();
-            matcher.or("description", Operator::Like, keyword.clone());
-            // 分类
-            let dao = match UserDao::new(user.id) {
-                Ok(dao) => dao,
-                Err(e) => return None,
-            };
-
-            // 获取子分类
-            let sub_categories = dao
-                .all::<Category>()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|c| c.name.contains(keyword))
-                .map(|c| c.id.to_string())
-                .collect::<Vec<_>>();
-            matcher.or("category_id", Operator::In, sub_categories.join(","));
-            search.matcher.and_matcher(matcher);
-        }
+    if let Some(keyword) = query.get("keyword").map(|k| k.trim()).filter(|k| !k.is_empty()) {
+        let mut matcher = Matcher::new();
+        matcher.or("description", Operator::Like, keyword);
+        let ids: Vec<i32> = categories
+            .iter()
+            .filter(|c| c.name.contains(keyword))
+            .map(|c| c.id)
+            .collect();
+        matcher.or_in("category_id", ids);
+        search.matcher.and_matcher(matcher);
     }
 
     if let Some(date_range) = query.get("date_range") {
         let date_range = DateRange::from(date_range.as_str());
-        if date_range != DateRange::Custom(String::new(), String::new()) {
-            let range = date_range.get_range();
-            search
-                .matcher
-                .and("date", Operator::Ge, format!("'{}'", range.0));
-            search
-                .matcher
-                .and("date", Operator::Le, format!("'{}'", range.1));
+        if !matches!(date_range, DateRange::Custom(..)) {
+            let (start, end) = date_range.get_range();
+            search.matcher.and("date", Operator::Ge, start);
+            search.matcher.and("date", Operator::Le, end);
         }
     }
-    let start_date = query.get("startDate");
-    let end_date = query.get("endDate");
-    if start_date.is_some() {
-        search
-            .matcher
-            .and("date", Operator::Ge, format!("'{}'", start_date.unwrap()));
+    if let Some(start_date) = query.get("startDate") {
+        search.matcher.and("date", Operator::Ge, start_date.trim());
     }
-    if end_date.is_some() {
-        search
-            .matcher
-            .and("date", Operator::Le, format!("'{}'", end_date.unwrap()));
+    if let Some(end_date) = query.get("endDate") {
+        search.matcher.and("date", Operator::Le, end_of_day(end_date));
     }
 
     // 分页
-    let page = query
-        .get("page")
-        .and_then(|p| p.parse::<isize>().ok())
-        .unwrap_or(1);
-    let page_size = query
-        .get("pageSize")
-        .and_then(|p| p.parse::<isize>().ok())
-        .unwrap_or(20);
-    search.start = (page - 1) * page_size;
-    search.limit = page_size;
+    let (page, page_size) = parse_pagination(query, 20, 200);
+    search.start = ((page - 1) * page_size) as isize;
+    search.limit = page_size as isize;
 
     // 按日期排序（最新的在前）
     search.sort.add("date", true);
+    Ok(search)
+}
 
-    Some(search)
+fn open_dao(user: &User) -> Result<UserDao, HttpResponse> {
+    UserDao::new(user.id).map_err(|e| internal_error("Database error", e))
 }
 
 // 4.2 获取账单详情
 pub async fn handle_get_bill(path: web::Path<i32>, user: User) -> impl Responder {
-    let bill_id = path.into_inner();
-
-    let dao = match UserDao::new(user.id) {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    let mut search = Search::new();
-    search.matcher.and("id", Operator::Eq, bill_id);
-    let bills = match dao.search::<Bill>(&mut search) {
-        Ok(bills) => bills,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
-    };
-
-    if bills.is_empty() {
-        return HttpResponse::NotFound().json(JsonResult::<()>::error("Bill not found"));
+    match dao.get::<Bill>(path.into_inner()) {
+        Ok(Some(bill)) => bill_response(&dao, bill),
+        Ok(None) => not_found("Bill not found"),
+        Err(e) => internal_error("Database error", e),
     }
-    let bill = bills.first().unwrap();
-    let accounts = dao.all::<Account>().unwrap_or_default();
-    let categories = dao.all::<Category>().unwrap_or_default();
-    let bill_response = build_bill_response(bill.clone(), &accounts, &categories);
-    HttpResponse::Ok().json(JsonResult::success(bill_response))
 }
 
 // 4.3 创建账单
 pub async fn handle_create_bill(req: web::Json<CreateBillRequest>, user: User) -> impl Responder {
-    let dao = match UserDao::new(user.id) {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
 
-    // 验证账户是否存在
-    let mut accounts = match dao.all::<Account>() {
-        Ok(accounts) => accounts,
-        Err(e) => {
-            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-                "Failed to fetch accounts: {:?}",
-                e
-            )));
-        }
-    };
+    let result = dao.transaction(|| -> Result<Bill, BillError> {
+        let now = Calendar::now().timestamp() as i32;
+        let mut bill = Bill {
+            id: 0,
+            user_id: user.id,
+            bill_type: req.bill_type.clone(),
+            amount: req.amount,
+            category_id: req.category_id,
+            account_id: req.account_id,
+            target_account_id: req.target_account_id,
+            description: req.description.clone().unwrap_or_default(),
+            date: normalize_date(&req.date)?,
+            created_at: now,
+            updated_at: now,
+        };
+        validate_bill(&dao, &mut bill)?;
 
-    // 2025-01-01 00:00:00
-    if req.date.len() != 19 {
-        return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-            "Invalid date format {}",
-            req.date
-        )));
-    }
+        let mut accounts = dao.all::<Account>()?;
+        apply_and_save(&dao, &bill, &mut accounts, BalanceOperation::Apply)?;
+        bill.id = dao.add(bill.clone())?;
+        Ok(bill)
+    });
 
-    let now = Calendar::now().timestamp() as i32;
-    let date = Calendar::from_datetime_str(&req.date).format_datetime();
-    let new_bill = Bill {
-        id: 0, // 数据库会自动生成
-        user_id: user.id,
-        bill_type: req.bill_type.clone(),
-        amount: req.amount,
-        category_id: req.category_id,
-        account_id: req.account_id,
-        target_account_id: req.target_account_id,
-        description: req.description.clone().unwrap_or_default(),
-        date: date.clone(),
-        created_at: now,
-        updated_at: now,
-    };
-
-    // 使用公共方法更新账户余额
-    if let Err(e) = update_account_balance(&dao, &new_bill, &mut accounts, BalanceOperation::Apply)
-    {
-        return HttpResponse::Ok().json(JsonResult::<()>::error(&e));
-    }
-
-    // 在事务中执行：先创建账单
-    match dao.add(new_bill.clone()) {
-        Ok(_) => {
-            let updated_accounts = dao.all::<Account>().unwrap_or_default();
-            let categories = dao.all::<Category>().unwrap_or_default();
-            // 获取新创建的账单并返回
-            let mut search = Search::new();
-            search.matcher.and("date", Operator::Eq, date);
-            search.matcher.and("amount", Operator::Eq, req.amount);
-
-            let new_bill = if let Ok(bills) = dao.search::<Bill>(&mut search) {
-                if bills.is_empty() {
-                    new_bill
-                } else {
-                    bills[0].clone()
-                }
-            } else {
-                new_bill
-            };
-
-            // 如果找不到新创建的账单，返回基本信息
-            let bill_response = build_bill_response(new_bill, &updated_accounts, &categories);
-            HttpResponse::Ok().json(JsonResult::success(bill_response))
-        }
-        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-            "Failed to create bill: {:?}",
-            e
-        ))),
+    match result {
+        Ok(bill) => bill_response(&dao, bill),
+        Err(e) => e.into_response("Failed to create bill"),
     }
 }
 
@@ -500,203 +385,78 @@ pub async fn handle_update_bill(
     user: User,
 ) -> impl Responder {
     let bill_id = path.into_inner();
-
-    let dao = match UserDao::new(user.id) {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
 
-    // 获取现有账单
-    let mut search = Search::new();
-    search.matcher.and("id", Operator::Eq, bill_id);
-    let bills = match dao.search::<Bill>(&mut search) {
-        Ok(bills) => bills,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
+    let result = dao.transaction(|| -> Result<Bill, BillError> {
+        let original = dao.get::<Bill>(bill_id)?.ok_or(BillError::NotFound)?;
+
+        let mut updated = original.clone();
+        updated.updated_at = Calendar::now().timestamp() as i32;
+        if let Some(bill_type) = &req.bill_type {
+            updated.bill_type = bill_type.clone();
         }
-    };
-
-    if bills.is_empty() {
-        return HttpResponse::NotFound().json(JsonResult::<()>::error("Bill not found"));
-    }
-    let original_bill = bills.first().unwrap();
-
-    // 获取账户信息
-    let mut accounts = match dao.all::<Account>() {
-        Ok(accounts) => accounts,
-        Err(e) => {
-            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-                "Failed to fetch accounts: {:?}",
-                e
-            )));
+        if let Some(amount) = req.amount {
+            updated.amount = amount;
         }
-    };
-
-    // 创建更新后的账单
-    let mut updated_bill = original_bill.clone();
-    updated_bill.updated_at = Calendar::now().timestamp() as i32;
-    updated_bill.user_id = user.id;
-
-    // 更新字段
-    if let Some(bill_type) = &req.bill_type {
-        updated_bill.bill_type = bill_type.clone();
-    }
-    if let Some(amount) = req.amount {
-        updated_bill.amount = amount;
-    }
-    if let Some(category_id) = req.category_id {
-        updated_bill.category_id = Some(category_id);
-    }
-    if let Some(account_id) = req.account_id {
-        updated_bill.account_id = account_id;
-    }
-    if let Some(target_account_id) = req.target_account_id {
-        updated_bill.target_account_id = Some(target_account_id);
-    }
-    if let Some(description) = &req.description {
-        updated_bill.description = description.clone();
-    }
-    if let Some(date) = &req.date {
-        // 2025-01-01 00:00:00
-        if date.len() != 19 {
-            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-                "Invalid date format {}",
-                date
-            )));
+        if let Some(category_id) = req.category_id {
+            updated.category_id = Some(category_id);
         }
-        updated_bill.date = Calendar::from_datetime_str(&date).format_datetime();
+        if let Some(account_id) = req.account_id {
+            updated.account_id = account_id;
+        }
+        if let Some(target_account_id) = req.target_account_id {
+            updated.target_account_id = Some(target_account_id);
+        }
+        if let Some(description) = &req.description {
+            updated.description = description.clone();
+        }
+        if let Some(date) = &req.date {
+            updated.date = normalize_date(date)?;
+        }
+        validate_bill(&dao, &mut updated)?;
+
+        let affects_balance = updated.bill_type != original.bill_type
+            || updated.amount != original.amount
+            || updated.account_id != original.account_id
+            || updated.target_account_id != original.target_account_id;
+        if affects_balance {
+            let mut accounts = dao.all::<Account>()?;
+            apply_and_save(&dao, &original, &mut accounts, BalanceOperation::Revert)?;
+            apply_and_save(&dao, &updated, &mut accounts, BalanceOperation::Apply)?;
+        }
+        dao.set(updated.clone())?;
+        Ok(updated)
+    });
+
+    match result {
+        Ok(bill) => bill_response(&dao, bill),
+        Err(e) => e.into_response("Failed to update bill"),
     }
+}
 
-    // 检查是否有影响账户余额的变更
-    let affects_balance = req.bill_type.is_some()
-        || req.amount.is_some()
-        || req.account_id.is_some()
-        || req.target_account_id.is_some();
-
-    if affects_balance {
-        // 先回滚原有账单对账户余额的影响
-        if let Err(e) = update_account_balance(
-            &dao,
-            &original_bill,
-            &mut accounts,
-            BalanceOperation::Revert,
-        ) {
-            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-                "Failed to revert original bill balance: {}",
-                e
-            )));
-        }
-
-        // 再应用新账单对账户余额的影响
-        if let Err(e) =
-            update_account_balance(&dao, &updated_bill, &mut accounts, BalanceOperation::Apply)
-        {
-            // 如果应用新账单失败，需要重新应用原有账单的影响来恢复状态
-            let _ = update_account_balance(
-                &dao,
-                &original_bill,
-                &mut accounts,
-                BalanceOperation::Apply,
-            );
-            return HttpResponse::Ok().json(JsonResult::<()>::error(&e));
-        }
-    }
-
-    // 更新账单信息
-    match dao.set(updated_bill.clone()) {
-        Ok(_) => {
-            let updated_accounts = dao.all::<Account>().unwrap_or_default();
-            let categories = dao.all::<Category>().unwrap_or_default();
-            let bill_response = build_bill_response(updated_bill, &updated_accounts, &categories);
-            HttpResponse::Ok().json(JsonResult::success(bill_response))
-        }
-        Err(e) => {
-            // 如果更新账单失败，且已经更新了账户余额，需要恢复账户余额
-            if affects_balance {
-                let _ = update_account_balance(
-                    &dao,
-                    &updated_bill,
-                    &mut accounts,
-                    BalanceOperation::Revert,
-                );
-                let _ = update_account_balance(
-                    &dao,
-                    &original_bill,
-                    &mut accounts,
-                    BalanceOperation::Apply,
-                );
-            }
-            HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-                "Failed to update bill: {:?}",
-                e
-            )))
-        }
-    }
+/// 回滚账单对余额的影响并删除账单（在一个事务中完成）
+fn delete_bill(dao: &UserDao, bill_id: i32) -> Result<(), BillError> {
+    dao.transaction(|| {
+        let bill = dao.get::<Bill>(bill_id)?.ok_or(BillError::NotFound)?;
+        let mut accounts = dao.all::<Account>()?;
+        apply_and_save(dao, &bill, &mut accounts, BalanceOperation::Revert)?;
+        dao.delete(bill)?;
+        Ok(())
+    })
 }
 
 // 4.5 删除账单
 pub async fn handle_delete_bill(path: web::Path<i32>, user: User) -> impl Responder {
-    let bill_id = path.into_inner();
-
-    let dao = match UserDao::new(user.id) {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    // 获取现有账单
-    let bills = match dao.all::<Bill>() {
-        Ok(bills) => bills,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
-    };
-
-    let bill = bills
-        .iter()
-        .find(|b| b.id == bill_id && b.user_id == user.id);
-    if bill.is_none() {
-        return HttpResponse::NotFound().json(JsonResult::<()>::error("Bill not found"));
-    }
-    let bill = bill.unwrap().clone();
-
-    // 获取账户信息
-    let mut accounts = match dao.all::<Account>() {
-        Ok(accounts) => accounts,
-        Err(e) => {
-            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-                "Failed to fetch accounts: {:?}",
-                e
-            )));
-        }
-    };
-
-    // 先回滚账单对账户余额的影响
-    if let Err(e) = update_account_balance(&dao, &bill, &mut accounts, BalanceOperation::Revert) {
-        return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-            "Failed to revert bill balance: {}",
-            e
-        )));
-    }
-
-    // 删除账单
-    match dao.delete(bill.clone()) {
-        Ok(_) => HttpResponse::Ok().json(JsonResult::<()>::default()),
-        Err(e) => {
-            // 如果删除失败，需要重新应用账单的影响来恢复状态
-            let _ = update_account_balance(&dao, &bill, &mut accounts, BalanceOperation::Apply);
-            HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-                "Failed to delete bill: {:?}",
-                e
-            )))
-        }
+    match delete_bill(&dao, path.into_inner()) {
+        Ok(()) => HttpResponse::Ok().json(JsonResult::<()>::default()),
+        Err(e) => e.into_response("Failed to delete bill"),
     }
 }
 
@@ -705,66 +465,20 @@ pub async fn handle_batch_delete_bills(
     req: web::Json<BatchDeleteRequest>,
     user: User,
 ) -> impl Responder {
-    let dao = match UserDao::new(user.id) {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
-    };
-
-    // 获取所有账单
-    let bills = match dao.all::<Bill>() {
-        Ok(bills) => bills,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
-    };
-
-    // 获取账户信息
-    let mut accounts = match dao.all::<Account>() {
-        Ok(accounts) => accounts,
-        Err(e) => {
-            return HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-                "Failed to fetch accounts: {:?}",
-                e
-            )));
-        }
+        Err(resp) => return resp,
     };
 
     let mut deleted_count = 0;
     let mut failed_bills = Vec::new();
-
     for bill_id in &req.ids {
-        if let Some(bill) = bills
-            .iter()
-            .find(|b| b.id == *bill_id && b.user_id == user.id)
-        {
-            // 先回滚账单对账户余额的影响
-            if let Err(e) =
-                update_account_balance(&dao, bill, &mut accounts, BalanceOperation::Revert)
-            {
-                log::log_err(&format!(
-                    "Failed to revert balance for bill {}: {}",
-                    bill_id, e
-                ));
+        match delete_bill(&dao, *bill_id) {
+            Ok(()) => deleted_count += 1,
+            Err(BillError::NotFound) => {}
+            Err(e) => {
+                log::log_err(&format!("Failed to delete bill {}: {:?}", bill_id, e));
                 failed_bills.push(*bill_id);
-                continue;
-            }
-
-            // 删除账单
-            match dao.delete(bill.clone()) {
-                Ok(_) => {
-                    deleted_count += 1;
-                }
-                Err(e) => {
-                    // 如果删除失败，重新应用账单的影响来恢复状态
-                    let _ =
-                        update_account_balance(&dao, bill, &mut accounts, BalanceOperation::Apply);
-                    log::log_err(&format!("Failed to delete bill {}: {:?}", bill_id, e));
-                    failed_bills.push(*bill_id);
-                }
             }
         }
     }
@@ -779,70 +493,56 @@ pub async fn handle_batch_delete_bills(
             failed_bills
         )
     };
-
     HttpResponse::Ok().json(JsonResult::success(message))
+}
+
+/// 查询账单并构建响应
+fn search_responses(
+    dao: &UserDao,
+    search: &mut Search,
+    accounts: &[Account],
+    categories: &[Category],
+) -> Result<Vec<BillResponse>, Error> {
+    Ok(dao
+        .search::<Bill>(search)?
+        .into_iter()
+        .map(|bill| build_bill_response(bill, accounts, categories))
+        .collect())
 }
 
 // 4.7 获取金额最大的支出和收入账单
 pub async fn handle_top_bills(
-    query: web::Query<std::collections::HashMap<String, String>>,
+    query: web::Query<HashMap<String, String>>,
     user: User,
 ) -> impl Responder {
     let limit = query
         .get("limit")
         .and_then(|l| l.parse::<isize>().ok())
-        .unwrap_or(5);
+        .unwrap_or(5)
+        .clamp(1, 50);
 
-    let dao = match UserDao::new(user.id) {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    // 查询支出
-    let mut search = build_search(&query, &user).unwrap_or_default();
-    search.sort.insert(0, "amount", true);
-    search.matcher.and_str("bill_type", Operator::Eq, "expense");
-    let expense_bills = match dao.search::<Bill>(&mut search) {
-        Ok(bills) => bills,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
-    };
-
-    // 查询收入
-    let mut search = build_search(&query, &user).unwrap_or_default();
-    search.sort.insert(0, "amount", true);
-    search.matcher.and_str("bill_type", Operator::Eq, "income");
-    let income_bills = match dao.search::<Bill>(&mut search) {
-        Ok(bills) => bills,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
-    };
-
     let accounts = dao.all::<Account>().unwrap_or_default();
     let categories = dao.all::<Category>().unwrap_or_default();
 
-    let expense_bill_responses: Vec<BillResponse> = expense_bills
-        .into_iter()
-        .map(|bill| build_bill_response(bill, &accounts, &categories))
-        .collect();
-    let income_bill_responses: Vec<BillResponse> = income_bills
-        .into_iter()
-        .map(|bill| build_bill_response(bill, &accounts, &categories))
-        .collect();
-
-    let top_bill_responses = TopBillResponse {
-        expense: expense_bill_responses,
-        income: income_bill_responses,
+    let top = |bill_type: &str| -> Result<Vec<BillResponse>, Error> {
+        let mut search = build_search(&query, &dao)?;
+        search.start = 0;
+        search.limit = limit;
+        search.sort.insert(0, "amount", true);
+        search.matcher.and("bill_type", Operator::Eq, bill_type);
+        search_responses(&dao, &mut search, &accounts, &categories)
     };
 
-    HttpResponse::Ok().json(JsonResult::success(top_bill_responses))
+    match (top("expense"), top("income")) {
+        (Ok(expense), Ok(income)) => {
+            HttpResponse::Ok().json(JsonResult::success(TopBillResponse { expense, income }))
+        }
+        (Err(e), _) | (_, Err(e)) => internal_error("Database error", e),
+    }
 }
 
 // 4.8 搜索账单
@@ -850,62 +550,39 @@ pub async fn handle_search_bills(
     query: web::Query<HashMap<String, String>>,
     user: User,
 ) -> impl Responder {
-    let dao = match UserDao::new(user.id) {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    // 搜索匹配的账单
-    let search = build_search(&query, &user);
-    let mut search = match search {
-        Some(search) => search,
-        None => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("search condition error")));
-        }
+    let mut search = match build_search(&query, &dao) {
+        Ok(search) => search,
+        Err(e) => return internal_error("Database error", e),
     };
 
     let bills = match dao.search::<Bill>(&mut search) {
         Ok(bills) => bills,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
     };
-
-    let total = search.total;
 
     let accounts = dao.all::<Account>().unwrap_or_default();
     let categories = dao.all::<Category>().unwrap_or_default();
 
-    // 计算统计信息
-    let total_expense: f64 = bills
-        .iter()
-        .filter(|b| b.bill_type == "expense")
-        .map(|b| b.amount)
-        .sum();
-    let total_income: f64 = bills
-        .iter()
-        .filter(|b| b.bill_type == "income")
-        .map(|b| b.amount)
-        .sum();
+    let sum = |bill_type: &str| -> f64 {
+        bills
+            .iter()
+            .filter(|b| b.bill_type == bill_type)
+            .map(|b| b.amount)
+            .sum()
+    };
+    let stats = SearchStats {
+        total: search.total,
+        total_expense: sum("expense"),
+        total_income: sum("income"),
+    };
 
-    let bill_responses: Vec<BillResponse> = bills
+    let bills = bills
         .into_iter()
         .map(|bill| build_bill_response(bill, &accounts, &categories))
         .collect();
-
-    let response = SearchStatsResponse {
-        bills: bill_responses,
-        stats: SearchStats {
-            total,
-            total_expense,
-            total_income,
-        },
-    };
-
-    HttpResponse::Ok().json(JsonResult::success(response))
+    HttpResponse::Ok().json(JsonResult::success(SearchStatsResponse { bills, stats }))
 }

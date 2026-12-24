@@ -1,20 +1,22 @@
-#![allow(dead_code)]
-
 use actix_cors::Cors;
+use actix_files::NamedFile;
+use actix_web::dev::{ServiceRequest, ServiceResponse, fn_service};
+use actix_web::error::InternalError;
 use actix_web::middleware::Logger;
-use actix_web::{web, App, HttpResponse, HttpServer, Responder};
+use actix_web::{App, HttpResponse, HttpServer, web};
 use app::JsonResult;
+use argon2::password_hash::rand_core::{OsRng, RngCore};
 use env_logger::Env;
 use lib_log::log;
-use lib_sql::utils::read_config;
-use serde::{Deserialize, Serialize};
+use lib_sql::sources::default_config;
+use lib_sql::utils::Config;
 use std::io;
 
 mod controller;
+mod job;
 mod middleware;
 mod model;
 mod utils;
-mod job;
 
 use controller::account::*;
 use controller::auth::*;
@@ -24,28 +26,47 @@ use controller::statistics::*;
 use controller::template::*;
 use model::*;
 
-// 应用状态
-#[derive(Clone, Debug, Deserialize, Serialize, Default)]
-struct AppState {}
+/// JWT 密钥环境变量名
+const JWT_SECRET_ENV: &str = "BILLRECO_JWT_SECRET";
+
+/// 读取 JWT 密钥：环境变量优先，其次配置文件；都没有时随机生成（重启后已签发的 token 失效）
+fn resolve_jwt_secret(config: &Config) -> Vec<u8> {
+    let configured = std::env::var(JWT_SECRET_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| config.jwt_secret.clone().filter(|s| !s.trim().is_empty()));
+    match configured {
+        Some(secret) => {
+            if secret.len() < 32 {
+                log::log_warn("jwt secret is shorter than 32 bytes, please use a longer random secret");
+            }
+            secret.into_bytes()
+        }
+        None => {
+            log::log_warn(&format!(
+                "no jwt secret configured (env {} or jwt_secret in config.toml), using a random secret; tokens will be invalid after restart",
+                JWT_SECRET_ENV
+            ));
+            let mut secret = vec![0u8; 64];
+            OsRng.fill_bytes(&mut secret);
+            secret
+        }
+    }
+}
 
 #[actix_web::main]
 async fn main() -> io::Result<()> {
-    // 初始化日志记录
-    unsafe {
-        std::env::set_var("RUST_LOG", "debug");
-    }
+    // 初始化日志记录，可通过 RUST_LOG 环境变量调整级别
     env_logger::init_from_env(Env::default().default_filter_or("info"));
 
-    let config = read_config("./conf/config.toml");
-    if let Err(e) = config {
-        return Err(io::Error::new(io::ErrorKind::Other, format!("{:?}", e)));
-    }
-    let config = config.unwrap();
+    let config = default_config().map_err(|e| io::Error::other(format!("{:?}", e)))?;
+
+    middleware::auth::init_jwt(&resolve_jwt_secret(config));
 
     // 初始化数据库
     if let Err(e) = init() {
         log::log_err(&format!("init database error: {:?}", e));
-        return Err(io::Error::new(io::ErrorKind::Other, "init database error"));
+        return Err(io::Error::other("init database error"));
     };
 
     // 启动定时任务
@@ -53,16 +74,17 @@ async fn main() -> io::Result<()> {
 
     let ip = "0.0.0.0";
     let port = 3000;
-    let webdir = config.webdir.unwrap_or("./web/".to_string());
+    let webdir = config.webdir.clone().unwrap_or("./web/".to_string());
     log::log_info(&format!("Server started on http://{}:{}, mapped to {}", ip, port, webdir));
     // 启动 HTTP 服务
     HttpServer::new(move || {
+        let index_dir = webdir.clone();
         App::new()
             .wrap(
-                Cors::default() // 添加 CORS 中间件
-                    .allow_any_origin() // 允许所有来源的跨域请求，你可以根据需要更改为特定的域名
-                    .allow_any_method() // 允许所有方法，如 GET, POST, PUT, DELETE 等
-                    .allow_any_header(), // 允许所有请求头，你可以根据需要更改为特定的请求头
+                Cors::default() // 使用 Bearer token 认证（非 cookie），允许跨域访问
+                    .allow_any_origin()
+                    .allow_any_method()
+                    .allow_any_header(),
             )
             // 认证相关路由
             .route("/api/auth/me", web::get().to(handle_me))
@@ -116,16 +138,21 @@ async fn main() -> io::Result<()> {
             .route("/api/templates/{id}", web::get().to(handle_get_template))
             .route("/api/templates/{id}", web::put().to(handle_update_template))
             .route("/api/templates/{id}", web::delete().to(handle_delete_template))
-            
+
             // 心跳路由
             .route("/api/ping", web::route().to(handle_ping))
             .wrap(Logger::default()) // 日志记录中间件
-            .app_data(web::JsonConfig::default().error_handler(handle_server_error)) //
-            .app_data(web::Data::new(AppState {}))
-            .service(actix_files::Files::new("/", &webdir).index_file("index.html"))
-            .default_service(web::get().to(handle_all_others))
+            .app_data(web::JsonConfig::default().error_handler(handle_json_error))
+            .service(
+                actix_files::Files::new("/", &webdir)
+                    .index_file("index.html")
+                    .default_handler(fn_service(move |req: ServiceRequest| {
+                        let index = std::path::Path::new(&index_dir).join("index.html");
+                        async move { spa_fallback(req, index).await }
+                    })),
+            )
     })
-    .bind(&format!("{}:{}", ip, port))?
+    .bind(format!("{}:{}", ip, port))?
     .run()
     .await
 }
@@ -135,26 +162,32 @@ async fn handle_ping() -> HttpResponse {
     HttpResponse::Ok().json("pong")
 }
 
-// 处理所有其他请求，重定向到 index.html
-// async fn handle_all_others(_app_data: web::Data<AppState>) -> Result<NamedFile, actix_web::Error> {
-//     let web_path = "";
-//     let index_path = format!("{}/index.html", web_path);
-//     let path = Path::new(&index_path);
-//     NamedFile::open(path).map_err(|_| actix_web::error::ErrorNotFound("index.html not found"))
-// }
-// 处理所有其他请求，返回错误信息
-async fn handle_all_others(
-    _app_data: web::Data<AppState>,
-) -> impl Responder {
-    HttpResponse::BadRequest().json(JsonResult::<()>::error("not found`"))
+/// 未匹配的请求：/api 下返回 404 json，其它路径返回前端 index.html（支持 SPA 路由刷新）
+async fn spa_fallback(
+    req: ServiceRequest,
+    index: std::path::PathBuf,
+) -> Result<ServiceResponse, actix_web::Error> {
+    let (req, _) = req.into_parts();
+    if req.path().starts_with("/api/") {
+        let res = HttpResponse::NotFound().json(JsonResult::<()>::error("not found"));
+        return Ok(ServiceResponse::new(req, res));
+    }
+    let res = match NamedFile::open_async(index).await {
+        Ok(file) => file.into_response(&req),
+        Err(_) => HttpResponse::NotFound().json(JsonResult::<()>::error("not found")),
+    };
+    Ok(ServiceResponse::new(req, res))
 }
 
-fn handle_server_error(
+/// 请求体 JSON 解析失败：返回 400 及 json 格式的错误信息
+fn handle_json_error(
     err: actix_web::error::JsonPayloadError,
     _req: &actix_web::HttpRequest,
 ) -> actix_web::Error {
-    let err2 = JsonResult::<()>::error(&err.to_string());
-    let err2 = serde_json::to_string(&err2).unwrap_or_default();
-
-    actix_web::error::ErrorInternalServerError(err2)
+    let message = err.to_string();
+    InternalError::from_response(
+        err,
+        HttpResponse::BadRequest().json(JsonResult::<()>::error(&message)),
+    )
+    .into()
 }

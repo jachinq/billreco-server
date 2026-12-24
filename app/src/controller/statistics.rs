@@ -1,5 +1,4 @@
 // 统计相关接口
-#![allow(dead_code, unused_variables)]
 
 use actix_web::{HttpResponse, Responder, web};
 use lib_date::Calendar;
@@ -9,28 +8,18 @@ use std::{cmp::Ordering, collections::HashMap, fmt::Debug};
 use crate::{
     JsonResult,
     controller::{
-        bill::{BillResponse, build_bill_response},
+        bad_request,
+        bill::{BillResponse, build_bill_response, end_of_day},
         category::build_category_tree,
+        internal_error,
     },
     model::{Account, AccountRecord, Bill, Category, User},
     utils::auth_db::UserDao,
 };
 use lib_sql::{
-    sources::Dao,
-    traits::CommInterface,
+    traits::Error,
     utils::{Operator, Search},
 };
-
-// 统计响应结构体
-#[derive(Debug, Serialize)]
-pub struct StatisticsResponse {
-    pub total_expense: f64,
-    pub total_income: f64,
-    pub balance: f64,
-    pub category_stats: Vec<CategoryStat>,
-    pub monthly_stats: Vec<MonthlyStat>,
-    pub recent_trend: Vec<DailyStat>,
-}
 
 // 分类统计
 #[derive(Debug, Serialize)]
@@ -88,170 +77,178 @@ pub struct MonthlyAssetStat {
     pub accounts: Vec<AccountRecord>,
 }
 
-// 辅助函数：根据日期过滤账单
-fn filter_bills_by_date(
-    query: &web::Query<HashMap<String, String>>,
-    user: User,
-) -> Result<Vec<Bill>, String> {
-    let dao = match UserDao::new(user.id) {
-        Ok(dao) => dao,
-        Err(e) => return Err(format!("{:?}", e)),
-    };
-    // 获取分类
-    let categories = dao.all::<Category>().unwrap_or_default();
+/// 某一年需要展示的月份数：往年 12 个月，今年到当前月，未来年份为 0
+pub(crate) fn months_in_year(year: i32, now: &Calendar) -> u32 {
+    match year.cmp(&now.year()) {
+        Ordering::Less => 12,
+        Ordering::Equal => now.month(),
+        Ordering::Greater => 0,
+    }
+}
 
-    // 按日期过滤
+/// 趋势统计的时间窗口：以 `end` 所在日为最后一天，共 `days` 天。
+/// 返回 (开始时间, 结束时间, 每天的日期 YYYY-MM-DD)
+pub(crate) fn trend_window(end: &Calendar, days: i32) -> (String, String, Vec<String>) {
+    let days = days.max(1);
+    let dates = (0..days)
+        .rev()
+        .map(|i| end.days_beg(-i).format_date())
+        .collect();
+    (
+        end.days_beg(-(days - 1)).format_datetime(),
+        end.days_end(0).format_datetime(),
+        dates,
+    )
+}
+
+fn sum_by_type<'a>(bills: impl Iterator<Item = &'a Bill> + Clone, bill_type: &str) -> f64 {
+    bills.filter(|b| b.bill_type == bill_type).map(|b| b.amount).sum()
+}
+
+fn open_dao(user: &User) -> Result<UserDao, HttpResponse> {
+    UserDao::new(user.id).map_err(|e| internal_error("Database error", e))
+}
+
+/// 查询当前用户在 [start, end] 之间的账单（均为闭区间，可为空）
+fn bills_between(dao: &UserDao, start: Option<&str>, end: Option<&str>) -> Result<Vec<Bill>, Error> {
     let mut search = Search::default();
-    search.matcher.and("user_id", Operator::Eq, user.id);
-    if let Some(start_date) = query.get("startDate").map(|s| s) {
-        search
-            .matcher
-            .and("date", Operator::Ge, format!("'{}'", start_date));
+    if let Some(start) = start {
+        search.matcher.and("date", Operator::Ge, start.trim());
     }
-    if let Some(end_date) = query.get("endDate").map(|s| s) {
-        search
-            .matcher
-            .and("date", Operator::Le, format!("'{}'", end_date));
+    if let Some(end) = end {
+        search.matcher.and("date", Operator::Le, end_of_day(end));
     }
-    let bills = match dao.search::<Bill>(&mut search) {
-        Ok(bills) => bills,
-        Err(e) => return Err(format!("{:?}", e)),
+    dao.search::<Bill>(&mut search)
+}
+
+/// 某一年的账单
+fn bills_of_year(dao: &UserDao, year: i32) -> Result<Vec<Bill>, Error> {
+    bills_between(
+        dao,
+        Some(&format!("{:04}-01-01 00:00:00", year)),
+        Some(&format!("{:04}-12-31 23:59:59", year)),
+    )
+}
+
+fn monthly_stats(year: i32, months: u32, bills: &[Bill]) -> Vec<MonthlyStat> {
+    (1..=months)
+        .map(|month| {
+            let month_str = format!("{}-{:02}", year, month);
+            let month_bills = bills.iter().filter(|b| b.date.starts_with(&month_str));
+            let expense = sum_by_type(month_bills.clone(), "expense");
+            let income = sum_by_type(month_bills, "income");
+            MonthlyStat {
+                month: month_str,
+                expense,
+                income,
+                balance: income - expense,
+            }
+        })
+        .collect()
+}
+
+fn build_stat(
+    category: (i32, Option<i32>, &str, &str),
+    mut bills: Vec<Bill>,
+    total_amount: f64,
+    accounts: &[Account],
+    categories: &[Category],
+) -> CategoryStat {
+    let (category_id, parent_id, name, color) = category;
+    let amount: f64 = bills.iter().map(|b| b.amount).sum();
+    bills.sort_by(|a, b| b.amount.partial_cmp(&a.amount).unwrap_or(Ordering::Equal));
+    CategoryStat {
+        parent_category_id: parent_id.unwrap_or(0),
+        category_id,
+        category_name: name.to_string(),
+        amount,
+        percentage: format!("{:.0}%", (amount / total_amount) * 100.0),
+        color: color.to_string(),
+        bills: bills
+            .into_iter()
+            .map(|b| build_bill_response(b, accounts, categories))
+            .collect(),
+    }
+}
+
+/// 按分类聚合账单。`first` 为 true 时把二级分类汇总到一级分类上，否则只统计二级分类。
+/// 占比的分母只包含仍存在分类的账单
+fn calculate_category_stats(
+    bills: &[Bill],
+    categories: &[Category],
+    accounts: &[Account],
+    bill_type: &str,
+    first: bool,
+) -> Vec<CategoryStat> {
+    let categories_map: HashMap<i32, &Category> = categories.iter().map(|c| (c.id, c)).collect();
+
+    let mut grouped: HashMap<i32, Vec<Bill>> = HashMap::new();
+    for bill in bills.iter().filter(|b| b.bill_type == bill_type) {
+        let Some(category) = bill.category_id.and_then(|id| categories_map.get(&id)) else {
+            continue;
+        };
+        let key = if first {
+            category.parent_id.unwrap_or(category.id)
+        } else if category.parent_id.is_some() {
+            category.id
+        } else {
+            continue;
+        };
+        grouped.entry(key).or_default().push(bill.clone());
+    }
+
+    let roots = if first {
+        build_category_tree(categories.to_vec())
+    } else {
+        vec![]
     };
-    Ok(bills)
-}
-
-// 辅助函数：计算一级分类统计
-fn calculate_first_category_stats(
-    bills: &[Bill],
-    categories: &[Category],
-    accounts: &[Account],
-    bill_type: &str,
-) -> Vec<CategoryStat> {
-    let filtered_bills: Vec<&Bill> = bills
-        .iter()
-        .filter(|b| b.bill_type == bill_type && b.category_id.is_some())
+    let grouped: Vec<_> = grouped
+        .into_iter()
+        .filter_map(|(id, bills)| {
+            let info = if first {
+                roots
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| (c.id, c.parent_id, c.name.clone(), c.color.clone()))
+            } else {
+                categories_map
+                    .get(&id)
+                    .map(|c| (c.id, c.parent_id, c.name.clone(), c.color.clone()))
+            };
+            info.map(|info| (info, bills))
+        })
         .collect();
 
-    let total_amount: f64 = filtered_bills.iter().map(|b| b.amount).sum();
-
+    let total_amount: f64 = grouped
+        .iter()
+        .flat_map(|(_, bills)| bills.iter().map(|b| b.amount))
+        .sum();
     if total_amount == 0.0 {
         return Vec::new();
     }
 
-    // 将二级分类的数据，统计到一级分类上
-    let categories_tree = build_category_tree(categories.to_vec());
-    let categories_map = categories
-        .iter()
-        .map(|c| (c.id, c))
-        .collect::<HashMap<_, _>>();
-
-    let mut category_bills_map: HashMap<i32, Vec<Bill>> = HashMap::new();
-    for bill in filtered_bills {
-        if let Some(category_id) = bill.category_id {
-            if let Some(category) = categories_map.get(&category_id) {
-                let id = if let Some(parent_id) = category.parent_id {
-                    parent_id
-                } else {
-                    category_id
-                };
-                category_bills_map
-                    .entry(id)
-                    .or_insert_with(Vec::new)
-                    .push(bill.clone());
-            }
-        }
-    }
-
-    // 组装最后返回的数据
-    let mut stats: Vec<CategoryStat> = category_bills_map
+    let mut stats: Vec<CategoryStat> = grouped
         .into_iter()
-        .filter_map(|(category_id, mut bills)| {
-            let amount = bills.iter().map(|b| b.amount).sum();
-            bills.sort_by(|a, b| b.amount.partial_cmp(&a.amount).unwrap_or(Ordering::Equal));
-            categories_tree
-                .iter()
-                .find(|c| c.id == category_id)
-                .map(|category| CategoryStat {
-                    parent_category_id: category.parent_id.unwrap_or(0),
-                    category_id,
-                    category_name: category.name.clone(),
-                    amount,
-                    percentage: format!("{:.0}%", (amount / total_amount) * 100.0),
-                    color: category.color.clone(),
-                    bills: bills
-                        .into_iter()
-                        .map(|b| build_bill_response(b, accounts, categories))
-                        .collect(),
-                })
+        .map(|((id, parent_id, name, color), bills)| {
+            build_stat(
+                (id, parent_id, &name, &color),
+                bills,
+                total_amount,
+                accounts,
+                categories,
+            )
         })
         .collect();
-
-    stats.sort_by(|a, b| b.amount.partial_cmp(&a.amount).unwrap());
+    stats.sort_by(|a, b| b.amount.partial_cmp(&a.amount).unwrap_or(Ordering::Equal));
     stats
 }
 
-// 辅助函数：计算二级分类统计
-fn calculate_second_category_stats(
-    bills: &[Bill],
-    categories: &[Category],
-    accounts: &[Account],
-    bill_type: &str,
-) -> Vec<CategoryStat> {
-    let filtered_bills: Vec<&Bill> = bills
-        .iter()
-        .filter(|b| b.bill_type == bill_type && b.category_id.is_some())
-        .collect();
-
-    let total_amount: f64 = filtered_bills.iter().map(|b| b.amount).sum();
-
-    if total_amount == 0.0 {
-        return Vec::new();
-    }
-
-    // 只统计二级分类的数据
-    let categories_map = categories
-        .iter()
-        .map(|c| (c.id, c))
-        .collect::<HashMap<_, _>>();
-
-    let mut category_bills_map: HashMap<i32, Vec<Bill>> = HashMap::new();
-    for bill in filtered_bills {
-        if let Some(category_id) = bill.category_id {
-            if let Some(category) = categories_map.get(&category_id) {
-                category_bills_map
-                    .entry(category_id)
-                    .or_insert_with(Vec::new)
-                    .push(bill.clone());
-            }
-        }
-    }
-
-    // 组装最后返回的数据
-    let mut stats: Vec<CategoryStat> = category_bills_map
-        .into_iter()
-        .filter_map(|(category_id, mut bills)| {
-            let amount = bills.iter().map(|b| b.amount).sum();
-            bills.sort_by(|a, b| b.amount.partial_cmp(&a.amount).unwrap_or(Ordering::Equal));
-            categories
-                .iter()
-                .find(|c| c.id == category_id && c.parent_id.unwrap_or(0) != 0)
-                .map(|category| CategoryStat {
-                    parent_category_id: category.parent_id.unwrap_or(0),
-                    category_id,
-                    category_name: category.name.clone(),
-                    amount,
-                    percentage: format!("{:.0}%", (amount / total_amount) * 100.0),
-                    color: category.color.clone(),
-                    bills: bills
-                        .into_iter()
-                        .map(|b| build_bill_response(b, accounts, categories))
-                        .collect(),
-                })
-        })
-        .collect();
-
-    stats.sort_by(|a, b| b.amount.partial_cmp(&a.amount).unwrap());
-    stats
+fn parse_year(query: &HashMap<String, String>) -> i32 {
+    query
+        .get("year")
+        .and_then(|y| y.parse::<i32>().ok())
+        .filter(|y| (1970..=9999).contains(y))
+        .unwrap_or_else(|| Calendar::now().year())
 }
 
 // 5.2 获取月度统计
@@ -259,66 +256,17 @@ pub async fn handle_monthly_statistics(
     query: web::Query<HashMap<String, String>>,
     user: User,
 ) -> impl Responder {
-    let year = query
-        .get("year")
-        .and_then(|y| y.parse::<i32>().ok())
-        .unwrap_or_else(|| Calendar::now().year());
-
-    let dao = match UserDao::new(user.id) {
+    let year = parse_year(&query);
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    // 按年过滤
-    let mut search = Search::default();
-    search.matcher.and("user_id", Operator::Eq, user.id);
-    search
-        .matcher
-        .and("date", Operator::Ge, format!("'{}'", year));
-    search
-        .matcher
-        .and("date", Operator::Lt, format!("'{}'", year + 1));
-    let bills = match dao.search::<Bill>(&mut search) {
+    let bills = match bills_of_year(&dao, year) {
         Ok(bills) => bills,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
     };
-
-    let month = Calendar::now().month();
-    let mut monthly_data = Vec::new();
-    for month in 1..=month {
-        let month_str = format!("{}-{:02}", year, month);
-        let month_bills: Vec<_> = bills
-            .iter()
-            .filter(|b| b.date.starts_with(&month_str))
-            .collect();
-
-        let expense: f64 = month_bills
-            .iter()
-            .filter(|b| b.bill_type == "expense")
-            .map(|b| b.amount)
-            .sum();
-
-        let income: f64 = month_bills
-            .iter()
-            .filter(|b| b.bill_type == "income")
-            .map(|b| b.amount)
-            .sum();
-
-        monthly_data.push(MonthlyStat {
-            month: month_str,
-            expense,
-            income,
-            balance: income - expense,
-        });
-    }
-
-    HttpResponse::Ok().json(JsonResult::success(monthly_data))
+    let months = months_in_year(year, &Calendar::now());
+    HttpResponse::Ok().json(JsonResult::success(monthly_stats(year, months, &bills)))
 }
 
 // 5.3 获取趋势数据
@@ -326,72 +274,40 @@ pub async fn handle_trend_statistics(
     query: web::Query<HashMap<String, String>>,
     user: User,
 ) -> impl Responder {
-    let end_date = query.get("endDate");
     let days = query
         .get("days")
         .and_then(|d| d.parse::<i32>().ok())
-        .unwrap_or(7);
-
-    // 获取当前日期
-    let now = match end_date {
-        Some(v) => Calendar::from_datetime_str(v),
+        .unwrap_or(7)
+        .clamp(1, 366);
+    let end = match query.get("endDate") {
+        Some(v) => match Calendar::parse_datetime(v) {
+            Some(end) => end,
+            None => return bad_request("Invalid endDate"),
+        },
         None => Calendar::now(),
     };
-    let start_date = Calendar::now().days_beg(-days).format_date();
-    let end_date = now.days_end(0).format_date();
+    let (start, end, dates) = trend_window(&end, days);
 
-    let dao = match Dao::new() {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    let mut search = Search::default();
-    search.matcher.and("user_id", Operator::Eq, user.id);
-    search
-        .matcher
-        .and("date", Operator::Ge, format!("'{}'", start_date));
-    search
-        .matcher
-        .and("date", Operator::Le, format!("'{}'", end_date));
-    let bills = match dao.list::<Bill>(&mut search) {
+    let bills = match bills_between(&dao, Some(&start), Some(&end)) {
         Ok(bills) => bills,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
     };
 
-    // 生成过去N天的趋势数据
-    let mut trend_data = Vec::new();
-    for i in (0..days).rev() {
-        let target_date = now.days_beg(-i);
-        let date = target_date.format_date();
-
-        // 筛选当天的账单
-        let day_bills: Vec<_> = bills.iter().filter(|b| b.date.starts_with(&date)).collect();
-
-        let expense: f64 = day_bills
-            .iter()
-            .filter(|b| b.bill_type == "expense")
-            .map(|b| b.amount)
-            .sum();
-
-        let income: f64 = day_bills
-            .iter()
-            .filter(|b| b.bill_type == "income")
-            .map(|b| b.amount)
-            .sum();
-
-        trend_data.push(DailyStat {
-            date,
-            expense,
-            income,
-        });
-    }
-
+    let trend_data: Vec<DailyStat> = dates
+        .into_iter()
+        .map(|date| {
+            let day_bills = bills.iter().filter(|b| b.date.starts_with(&date));
+            DailyStat {
+                expense: sum_by_type(day_bills.clone(), "expense"),
+                income: sum_by_type(day_bills, "income"),
+                date,
+            }
+        })
+        .collect();
     HttpResponse::Ok().json(JsonResult::success(trend_data))
 }
 
@@ -402,38 +318,31 @@ pub async fn handle_category_statistics(
 ) -> impl Responder {
     let category_type = match query.get("type") {
         Some(t) => t,
-        None => {
-            return HttpResponse::BadRequest()
-                .json(JsonResult::<()>::error("Missing type parameter"));
-        }
+        None => return bad_request("Missing type parameter"),
     };
-
-    let dao = match UserDao::new(user.id) {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-    // 获取分类
-    let categories = dao.all::<Category>().unwrap_or_default();
-
-    // 按日期过滤
-    let bills = match filter_bills_by_date(&query, user) {
+    let bills = match bills_between(
+        &dao,
+        query.get("startDate").map(String::as_str),
+        query.get("endDate").map(String::as_str),
+    ) {
         Ok(bills) => bills,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
     };
+    let categories = dao.all::<Category>().unwrap_or_default();
     let accounts = dao.all::<Account>().unwrap_or_default();
 
-    let category_stats = if let Some(_first) = query.get("first") {
-        calculate_first_category_stats(&bills, &categories, &accounts, category_type)
-    } else {
-        calculate_second_category_stats(&bills, &categories, &accounts, category_type)
-    };
-    HttpResponse::Ok().json(JsonResult::success(category_stats))
+    let stats = calculate_category_stats(
+        &bills,
+        &categories,
+        &accounts,
+        category_type,
+        query.contains_key("first"),
+    );
+    HttpResponse::Ok().json(JsonResult::success(stats))
 }
 
 // 5.5 获取概览
@@ -441,37 +350,27 @@ pub async fn handle_overview_statistics(
     query: web::Query<HashMap<String, String>>,
     user: User,
 ) -> impl Responder {
-    let bills = match filter_bills_by_date(&query, user) {
+    let dao = match open_dao(&user) {
+        Ok(dao) => dao,
+        Err(resp) => return resp,
+    };
+    let bills = match bills_between(
+        &dao,
+        query.get("startDate").map(String::as_str),
+        query.get("endDate").map(String::as_str),
+    ) {
         Ok(bills) => bills,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
     };
 
-    let expense = bills
-        .iter()
-        .filter(|b| b.bill_type == "expense")
-        .map(|b| b.amount)
-        .sum();
-
-    let income = bills
-        .iter()
-        .filter(|b| b.bill_type == "income")
-        .map(|b| b.amount)
-        .sum();
-
-    let balance = income - expense;
-    let bill_count = bills.len();
-
-    let response = CurrentMonthResponse {
+    let expense = sum_by_type(bills.iter(), "expense");
+    let income = sum_by_type(bills.iter(), "income");
+    HttpResponse::Ok().json(JsonResult::success(CurrentMonthResponse {
         expense,
         income,
-        balance,
-        bill_count,
-    };
-
-    HttpResponse::Ok().json(JsonResult::success(response))
+        balance: income - expense,
+        bill_count: bills.len(),
+    }))
 }
 
 // 5.6 获取年度统计
@@ -479,124 +378,56 @@ pub async fn handle_yearly_statistics(
     query: web::Query<HashMap<String, String>>,
     user: User,
 ) -> impl Responder {
-    let year = query
-        .get("year")
-        .and_then(|y| y.parse::<i32>().ok())
-        .unwrap_or_else(|| Calendar::now().year());
-
-    let dao = match UserDao::new(user.id) {
+    let year = parse_year(&query);
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    let bills = match dao.all::<Bill>() {
+    let bills = match bills_of_year(&dao, year) {
         Ok(bills) => bills,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
     };
-
     let categories = dao.all::<Category>().unwrap_or_default();
-
-    // 按年过滤
-    let year_bills: Vec<Bill> = bills
-        .into_iter()
-        .filter(|b| b.date.starts_with(&year.to_string()))
-        .collect();
-
-    let total_expense: f64 = year_bills
-        .iter()
-        .filter(|b| b.bill_type == "expense")
-        .map(|b| b.amount)
-        .sum();
-
-    let total_income: f64 = year_bills
-        .iter()
-        .filter(|b| b.bill_type == "income")
-        .map(|b| b.amount)
-        .sum();
-
-    // 月度数据
-    let mut monthly_data = Vec::new();
-    for month in 1..=12 {
-        let month_str = format!("{}-{:02}", year, month);
-        let month_bills: Vec<&Bill> = year_bills
-            .iter()
-            .filter(|b| b.date.starts_with(&month_str))
-            .collect();
-
-        let expense: f64 = month_bills
-            .iter()
-            .filter(|b| b.bill_type == "expense")
-            .map(|b| b.amount)
-            .sum();
-
-        let income: f64 = month_bills
-            .iter()
-            .filter(|b| b.bill_type == "income")
-            .map(|b| b.amount)
-            .sum();
-
-        monthly_data.push(MonthlyStat {
-            month: month_str,
-            expense,
-            income,
-            balance: income - expense,
-        });
-    }
-
     let accounts = dao.all::<Account>().unwrap_or_default();
-    // 分类统计
-    let top_categories =
-        calculate_first_category_stats(&year_bills, &categories, &accounts, "expense");
 
-    let response = YearlyResponse {
+    let total_expense = sum_by_type(bills.iter(), "expense");
+    let total_income = sum_by_type(bills.iter(), "income");
+    HttpResponse::Ok().json(JsonResult::success(YearlyResponse {
         total_expense,
         total_income,
         balance: total_income - total_expense,
-        monthly_data,
-        top_categories,
-    };
-
-    HttpResponse::Ok().json(JsonResult::success(response))
+        monthly_data: monthly_stats(year, 12, &bills),
+        top_categories: calculate_category_stats(&bills, &categories, &accounts, "expense", true),
+    }))
 }
 
 // 5.7 获取月度资产统计
-pub async fn handle_monthly_asset_statistics(
-    query: web::Query<HashMap<String, String>>,
-    user: User,
-) -> impl Responder {
-    let dao = match UserDao::new(user.id) {
+pub async fn handle_monthly_asset_statistics(user: User) -> impl Responder {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
+    };
+    let records = match dao.all::<AccountRecord>() {
+        Ok(records) => records,
+        Err(e) => return internal_error("Database error", e),
     };
 
-    let accounts = dao.all::<AccountRecord>().unwrap_or_default();
-
     let now = Calendar::now();
-    let months = recent_month_keys(now.year(), now.month() as i32);
-    let mut result = Vec::new();
-    for month_key in months {
-        let month_accounts = accounts
-            .iter()
-            .filter(|a| a.date.starts_with(&month_key))
-            .cloned()
-            .collect::<Vec<_>>();
-        let balance = month_accounts.iter().map(|a| a.balance).sum::<f64>();
-        result.push(MonthlyAssetStat {
-            month: month_key,
-            balance,
-            accounts: month_accounts,
-        });
-    }
-
+    let result: Vec<MonthlyAssetStat> = recent_month_keys(now.year(), now.month() as i32)
+        .into_iter()
+        .map(|month_key| {
+            let accounts: Vec<AccountRecord> = records
+                .iter()
+                .filter(|a| a.date.starts_with(&month_key))
+                .cloned()
+                .collect();
+            MonthlyAssetStat {
+                balance: accounts.iter().map(|a| a.balance).sum(),
+                month: month_key,
+                accounts,
+            }
+        })
+        .collect();
     HttpResponse::Ok().json(JsonResult::success(result))
 }
 
@@ -614,14 +445,16 @@ fn recent_month_keys(year: i32, month: i32) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::recent_month_keys;
+    use super::*;
+
+    fn at(s: &str) -> Calendar {
+        Calendar::parse_datetime(s).unwrap()
+    }
 
     #[test]
     fn recent_month_keys_excludes_current_month() {
         let months = recent_month_keys(2026, 2);
         assert_eq!(months.len(), 12);
-        assert_eq!(months.first().unwrap(), "2025-02");
-        assert_eq!(months.last().unwrap(), "2026-01");
         assert_eq!(
             months,
             vec![
@@ -629,5 +462,36 @@ mod tests {
                 "2025-08", "2025-09", "2025-10", "2025-11", "2025-12", "2026-01",
             ]
         );
+    }
+
+    #[test]
+    fn past_years_show_all_twelve_months() {
+        assert_eq!(months_in_year(2025, &at("2026-02-10 08:00:00")), 12);
+    }
+
+    #[test]
+    fn current_year_shows_months_up_to_now() {
+        assert_eq!(months_in_year(2026, &at("2026-02-10 08:00:00")), 2);
+    }
+
+    #[test]
+    fn future_years_show_no_months() {
+        assert_eq!(months_in_year(2027, &at("2026-02-10 08:00:00")), 0);
+    }
+
+    #[test]
+    fn trend_window_ends_on_the_given_day_and_includes_it_fully() {
+        let (start, end, dates) = trend_window(&at("2026-03-02 10:00:00"), 3);
+        assert_eq!(start, "2026-02-28 00:00:00");
+        assert_eq!(end, "2026-03-02 23:59:59");
+        assert_eq!(dates, vec!["2026-02-28", "2026-03-01", "2026-03-02"]);
+    }
+
+    #[test]
+    fn trend_window_for_a_past_end_date_is_not_anchored_to_today() {
+        let (start, end, dates) = trend_window(&at("2024-01-01"), 1);
+        assert_eq!(start, "2024-01-01 00:00:00");
+        assert_eq!(end, "2024-01-01 23:59:59");
+        assert_eq!(dates, vec!["2024-01-01"]);
     }
 }

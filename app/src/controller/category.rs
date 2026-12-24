@@ -1,5 +1,4 @@
 // 分类相关接口
-#![allow(dead_code, unused_variables)]
 
 use actix_web::{HttpResponse, Responder, web};
 use lib_date::model::Calendar;
@@ -7,10 +6,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     JsonResult,
+    controller::{bad_request, internal_error, not_found},
     model::{Category, User},
     utils::auth_db::UserDao,
 };
-use lib_sql::{sources::Dao, traits::CommInterface};
+
+const CATEGORY_TYPES: [&str; 2] = ["expense", "income"];
 
 // 创建分类请求结构体
 #[derive(Debug, Deserialize)]
@@ -20,6 +21,7 @@ pub struct CreateCategoryRequest {
     pub icon: String,
     pub color: String,
     pub parent_id: Option<i32>,
+    #[serde(default)]
     pub sort: i32,
 }
 
@@ -47,23 +49,6 @@ pub struct CategoryResponse {
     pub updated_at: String,
 }
 
-// 分类统计结构体
-#[derive(Debug, Serialize)]
-pub struct CategoryStat {
-    pub category_id: i32,
-    pub category_name: String,
-    pub amount: f64,
-    pub percentage: f64,
-    pub color: String,
-}
-
-// 分类统计响应结构体
-#[derive(Debug, Serialize)]
-pub struct CategoryStatsResponse {
-    pub expense: Vec<CategoryStat>,
-    pub income: Vec<CategoryStat>,
-}
-
 impl From<Category> for CategoryResponse {
     fn from(category: Category) -> Self {
         CategoryResponse {
@@ -82,41 +67,49 @@ impl From<Category> for CategoryResponse {
 
 // 构建分类树结构
 pub fn build_category_tree(categories: Vec<Category>) -> Vec<CategoryResponse> {
-    let mut category_map = std::collections::HashMap::new();
-    let mut root_categories = Vec::new();
-
-    // 转换为 CategoryResponse 并建立映射
-    for category in categories {
-        let category_response = CategoryResponse::from(category.clone());
-        category_map.insert(category.id, category_response);
-    }
-
-    // 构建树结构
-    let all_categories: Vec<CategoryResponse> = category_map.into_values().collect();
     let mut children_map: std::collections::HashMap<i32, Vec<CategoryResponse>> =
         std::collections::HashMap::new();
+    let mut roots = Vec::new();
 
-    for category in all_categories.iter() {
-        if let Some(parent_id) = category.parent_id {
-            children_map
-                .entry(parent_id)
-                .or_insert_with(Vec::new)
-                .push(category.clone());
+    for category in categories {
+        let response = CategoryResponse::from(category);
+        match response.parent_id {
+            Some(parent_id) => children_map.entry(parent_id).or_default().push(response),
+            None => roots.push(response),
         }
     }
 
-    // 分离根分类和子分类
-    for mut category in all_categories {
-        if let Some(children) = children_map.remove(&category.id) {
-            category.children = children;
-        }
-
-        if category.parent_id.is_none() {
-            root_categories.push(category);
+    for root in roots.iter_mut() {
+        if let Some(children) = children_map.remove(&root.id) {
+            root.children = children;
         }
     }
+    roots
+}
 
-    root_categories
+fn open_dao(user: &User) -> Result<UserDao, HttpResponse> {
+    UserDao::new(user.id).map_err(|e| internal_error("Database error", e))
+}
+
+/// 校验父分类：必须属于当前用户、是一级分类且不是自身
+fn validate_parent(
+    categories: &[Category],
+    self_id: Option<i32>,
+    parent_id: Option<i32>,
+) -> Result<(), HttpResponse> {
+    let Some(parent_id) = parent_id else {
+        return Ok(());
+    };
+    if Some(parent_id) == self_id {
+        return Err(bad_request("Category cannot be its own parent"));
+    }
+    match categories.iter().find(|c| c.id == parent_id) {
+        None => Err(bad_request("Parent category not found")),
+        Some(parent) if parent.parent_id.is_some() => {
+            Err(bad_request("Parent category must be a top-level category"))
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 // 3.1 获取分类列表
@@ -124,41 +117,19 @@ pub async fn handle_list_categories(
     query: web::Query<std::collections::HashMap<String, String>>,
     user: User,
 ) -> impl Responder {
-    let dao = match UserDao::new(user.id) {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    let categories = match dao.all::<Category>() {
+    let mut categories = match dao.all::<Category>() {
         Ok(categories) => categories,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
     };
 
-    let mut categories = categories
-        .iter()
-        .filter(|c| c.user_id == user.id)
-        .collect::<Vec<_>>();
-
-    // 排序
     categories.sort_by_key(|c| c.sort);
-
-    // 过滤类型
-    let categories = if let Some(category_type) = query.get("type") {
-        categories
-            .into_iter()
-            .filter(|c| c.category_type == *category_type)
-            .collect()
-    } else {
-        categories
-    };
-
-    // let category_tree = build_category_tree(filtered_categories);
+    if let Some(category_type) = query.get("type") {
+        categories.retain(|c| c.category_type == *category_type);
+    }
     HttpResponse::Ok().json(JsonResult::success(categories))
 }
 
@@ -167,19 +138,29 @@ pub async fn handle_create_category(
     req: web::Json<CreateCategoryRequest>,
     user: User,
 ) -> impl Responder {
-    let dao = match Dao::new() {
+    if req.name.trim().is_empty() {
+        return bad_request("Category name is required");
+    }
+    if !CATEGORY_TYPES.contains(&req.category_type.as_str()) {
+        return bad_request("Invalid category type");
+    }
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
+    let categories = match dao.all::<Category>() {
+        Ok(categories) => categories,
+        Err(e) => return internal_error("Database error", e),
+    };
+    if let Err(resp) = validate_parent(&categories, None, req.parent_id) {
+        return resp;
+    }
 
     let now = Calendar::now().timestamp() as i32;
-    let new_category = Category {
-        id: 0, // 数据库会自动生成
+    let mut new_category = Category {
+        id: 0,
         user_id: user.id,
-        name: req.name.clone(),
+        name: req.name.trim().to_string(),
         category_type: req.category_type.clone(),
         icon: req.icon.clone(),
         color: req.color.clone(),
@@ -190,26 +171,11 @@ pub async fn handle_create_category(
     };
 
     match dao.add(new_category.clone()) {
-        Ok(_) => {
-            // 获取新创建的分类
-            if let Ok(categories) = dao.list_all::<Category>() {
-                if let Some(category) = categories
-                    .iter()
-                    .find(|c| c.name == req.name && c.user_id == 1)
-                {
-                    let category_response = CategoryResponse::from(category.clone());
-                    return HttpResponse::Ok().json(JsonResult::success(category_response));
-                }
-            }
-
-            // 如果找不到新创建的分类，返回基本信息
-            let category_response = CategoryResponse::from(new_category);
-            HttpResponse::Ok().json(JsonResult::success(category_response))
+        Ok(id) => {
+            new_category.id = id;
+            HttpResponse::Ok().json(JsonResult::success(CategoryResponse::from(new_category)))
         }
-        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-            "Failed to create category: {:?}",
-            e
-        ))),
+        Err(e) => internal_error("Failed to create category", e),
     }
 }
 
@@ -220,102 +186,77 @@ pub async fn handle_update_category(
     user: User,
 ) -> impl Responder {
     let category_id = path.into_inner();
-
-    let dao = match Dao::new() {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    // 获取现有分类
-    let categories = match dao.list_all::<Category>() {
+    let categories = match dao.all::<Category>() {
         Ok(categories) => categories,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
+    };
+    let mut category = match categories.iter().find(|c| c.id == category_id) {
+        Some(category) => category.clone(),
+        None => return not_found("Category not found"),
     };
 
-    let category = categories.iter().find(|c| c.id == category_id);
-    if category.is_none() {
-        return HttpResponse::NotFound().json(JsonResult::<()>::error("Category not found"));
-    }
-
-    let mut updated_category = category.unwrap().clone();
-    updated_category.updated_at = Calendar::now().timestamp() as i32;
-    updated_category.user_id = user.id;
-
-    // 更新字段
     if let Some(name) = &req.name {
-        updated_category.name = name.clone();
+        if name.trim().is_empty() {
+            return bad_request("Category name cannot be empty");
+        }
+        category.name = name.trim().to_string();
     }
     if let Some(category_type) = &req.category_type {
-        updated_category.category_type = category_type.clone();
+        if !CATEGORY_TYPES.contains(&category_type.as_str()) {
+            return bad_request("Invalid category type");
+        }
+        category.category_type = category_type.clone();
     }
     if let Some(icon) = &req.icon {
-        updated_category.icon = icon.clone();
+        category.icon = icon.clone();
     }
     if let Some(color) = &req.color {
-        updated_category.color = color.clone();
+        category.color = color.clone();
     }
     if let Some(parent_id) = req.parent_id {
-        updated_category.parent_id = Some(parent_id);
-    }
-
-    match dao.set(updated_category.clone()) {
-        Ok(_) => {
-            let category_response = CategoryResponse::from(updated_category);
-            HttpResponse::Ok().json(JsonResult::success(category_response))
+        if let Err(resp) = validate_parent(&categories, Some(category_id), Some(parent_id)) {
+            return resp;
         }
-        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-            "Failed to update category: {:?}",
-            e
-        ))),
+        if categories.iter().any(|c| c.parent_id == Some(category_id)) {
+            return bad_request("Category with subcategories cannot become a subcategory");
+        }
+        category.parent_id = Some(parent_id);
+    }
+    category.updated_at = Calendar::now().timestamp() as i32;
+
+    match dao.set(category.clone()) {
+        Ok(_) => HttpResponse::Ok().json(JsonResult::success(CategoryResponse::from(category))),
+        Err(e) => internal_error("Failed to update category", e),
     }
 }
 
 // 3.4 删除分类
 pub async fn handle_delete_category(path: web::Path<i32>, user: User) -> impl Responder {
     let category_id = path.into_inner();
-
-    let dao = match Dao::new() {
+    let dao = match open_dao(&user) {
         Ok(dao) => dao,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(resp) => return resp,
     };
-
-    // 获取现有分类
-    let categories = match dao.list_all::<Category>() {
+    let categories = match dao.all::<Category>() {
         Ok(categories) => categories,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .json(JsonResult::<()>::error(&format!("Database error: {:?}", e)));
-        }
+        Err(e) => return internal_error("Database error", e),
     };
-
-    let category = categories
-        .iter()
-        .find(|c| c.id == category_id && c.user_id == user.id);
-    if category.is_none() {
-        return HttpResponse::NotFound().json(JsonResult::<()>::error("Category not found"));
-    }
+    let category = match categories.iter().find(|c| c.id == category_id) {
+        Some(category) => category.clone(),
+        None => return not_found("Category not found"),
+    };
 
     // 检查是否有子分类
     if categories.iter().any(|c| c.parent_id == Some(category_id)) {
-        return HttpResponse::BadRequest().json(JsonResult::<()>::error(
-            "Cannot delete category with subcategories",
-        ));
+        return bad_request("Cannot delete category with subcategories");
     }
 
-    match dao.delete(category.unwrap().clone()) {
+    match dao.delete(category) {
         Ok(_) => HttpResponse::Ok().json(JsonResult::<()>::default()),
-        Err(e) => HttpResponse::InternalServerError().json(JsonResult::<()>::error(&format!(
-            "Failed to delete category: {:?}",
-            e
-        ))),
+        Err(e) => internal_error("Failed to delete category", e),
     }
 }

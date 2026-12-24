@@ -8,3 +8,4 @@ pub mod traits;
 pub mod utils;
 
 pub use sqlite::Connection as SqliteConnection;
+pub use sqlite::Value;
