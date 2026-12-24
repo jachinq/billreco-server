@@ -335,10 +335,12 @@ fn build_search(query: &HashMap<String, String>, dao: &UserDao) -> Result<Search
         search.matcher.and("date", Operator::Le, end_of_day(end_date));
     }
 
-    // 分页
-    let (page, page_size) = parse_pagination(query, 20, 200);
-    search.start = ((page - 1) * page_size) as isize;
-    search.limit = page_size as isize;
+    // 分页：pageSize = -1 表示不分页，返回全部匹配记录
+    if query.get("pageSize").map(|s| s.trim()) != Some("-1") {
+        let (page, page_size) = parse_pagination(query, 20, 200);
+        search.start = ((page - 1) * page_size) as isize;
+        search.limit = page_size as isize;
+    }
 
     // 按日期排序（最新的在前）
     search.sort.add("date", true);
@@ -610,7 +612,11 @@ pub async fn handle_search_bills(
         )
     };
     let stats = SearchStats {
-        total: search.total,
+        total: if search.is_seach_total() {
+            search.total
+        } else {
+            bills.len() as i64
+        },
         total_expense: sum("expense"),
         total_income: sum("income"),
     };
