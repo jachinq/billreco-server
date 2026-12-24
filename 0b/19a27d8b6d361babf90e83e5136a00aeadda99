@@ -1,0 +1,22 @@
+app/src/controller/bill.rs
+  h_265aca826d0575 12,181-187,195,365,367,373,410,412,418,426
+app/src/controller/mod.rs
+  h_265aca826d0575 49-70
+app/src/controller/template.rs
+  h_265aca826d0575 10,150-156,174-177,180,183,274-276,280,309,322,324,327,330,332
+app/src/middleware/auth.rs
+  h_265aca826d0575 13-14,130,134,142
+docs/认证系统使用指南.md
+  h_265aca826d0575 31
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0b19a27d8b6d361babf90e83e5136a00aeadda99",
+  "prompts": {},
+  "humans": {
+    "h_265aca826d0575": {
+      "author": "Jachin <jachinq@163.com>"
+    }
+  }
+}
