@@ -12,22 +12,28 @@ pub enum BalanceOperation {
 /// 合法的账单类型
 pub const BILL_TYPES: [&str; 3] = ["expense", "income", "transfer"];
 
-/// 计算账单对账户余额的影响并直接修改 `accounts`（不访问数据库），返回余额发生变化的账户 id。
+/// 账单对单个账户余额的影响
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BalanceChange {
+    pub account_id: i32,
+    /// 变动金额（分），正为增加，负为减少
+    pub delta: i64,
+}
+
+/// 计算账单对账户余额的影响（纯计算，不修改账户、不访问数据库）。
 ///
 /// - Apply：账户必须存在；转账必须有目标账户且不能与源账户相同。
 /// - Revert：已不存在的账户会被跳过，保证历史孤儿账单仍可修改/删除。
-///
-/// 出错时 `accounts` 保持不变。
-pub fn apply_bill(
+pub fn bill_changes(
     bill: &Bill,
-    accounts: &mut [Account],
+    accounts: &[Account],
     op: BalanceOperation,
-) -> Result<Vec<i32>, String> {
+) -> Result<Vec<BalanceChange>, String> {
     if !BILL_TYPES.contains(&bill.bill_type.as_str()) {
         return Err("Invalid bill type".to_string());
     }
     let applying = op == BalanceOperation::Apply;
-    let factor = if applying { 1.0 } else { -1.0 };
+    let factor = if applying { 1 } else { -1 };
 
     // 转账的目标账户；与源账户相同的历史数据回滚时只处理源账户
     let target_id = if bill.bill_type == "transfer" {
@@ -45,128 +51,124 @@ pub fn apply_bill(
         None
     };
 
-    let main_idx = accounts.iter().position(|a| a.id == bill.account_id);
-    let target_idx = target_id.and_then(|t| accounts.iter().position(|a| a.id == t));
+    let exists = |id: i32| accounts.iter().any(|a| a.id == id);
+    let main_exists = exists(bill.account_id);
+    let target_exists = target_id.is_some_and(exists);
     if applying {
-        if main_idx.is_none() {
+        if !main_exists {
             return Err("Account not found".to_string());
         }
-        if target_id.is_some() && target_idx.is_none() {
+        if target_id.is_some() && !target_exists {
             return Err("Target account not found".to_string());
         }
     }
 
-    let mut changed = vec![];
-    if let Some(i) = main_idx {
-        let delta = if bill.bill_type == "income" { bill.amount } else { -bill.amount };
-        accounts[i].balance += delta * factor;
-        changed.push(accounts[i].id);
+    let mut changes = vec![];
+    if main_exists {
+        let delta = if bill.bill_type == "income" { bill.amount_cents } else { -bill.amount_cents };
+        changes.push(BalanceChange {
+            account_id: bill.account_id,
+            delta: delta * factor,
+        });
     }
-    if let Some(j) = target_idx {
-        accounts[j].balance += bill.amount * factor;
-        changed.push(accounts[j].id);
+    if let (true, Some(target)) = (target_exists, target_id) {
+        changes.push(BalanceChange {
+            account_id: target,
+            delta: bill.amount_cents * factor,
+        });
     }
-    Ok(changed)
+    Ok(changes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn account(id: i32, balance: f64) -> Account {
+    fn account(id: i32) -> Account {
         Account {
             id,
-            balance,
             ..Account::default()
         }
     }
 
-    fn bill(bill_type: &str, amount: f64, account_id: i32, target: Option<i32>) -> Bill {
+    fn bill(bill_type: &str, amount_cents: i64, account_id: i32, target: Option<i32>) -> Bill {
         Bill {
             bill_type: bill_type.to_string(),
-            amount,
+            amount_cents,
             account_id,
             target_account_id: target,
             ..Bill::default()
         }
     }
 
-    fn balances(accounts: &[Account]) -> Vec<f64> {
-        accounts.iter().map(|a| a.balance).collect()
+    fn change(account_id: i32, delta: i64) -> BalanceChange {
+        BalanceChange { account_id, delta }
     }
 
     #[test]
     fn applying_an_expense_reduces_the_account() {
-        let mut accounts = vec![account(1, 100.0), account(2, 50.0)];
-        let changed = apply_bill(&bill("expense", 30.0, 1, None), &mut accounts, BalanceOperation::Apply).unwrap();
-        assert_eq!(changed, vec![1]);
-        assert_eq!(balances(&accounts), vec![70.0, 50.0]);
+        let accounts = vec![account(1), account(2)];
+        let changes = bill_changes(&bill("expense", 3000, 1, None), &accounts, BalanceOperation::Apply).unwrap();
+        assert_eq!(changes, vec![change(1, -3000)]);
     }
 
     #[test]
     fn reverting_an_income_reduces_the_account() {
-        let mut accounts = vec![account(1, 100.0)];
-        apply_bill(&bill("income", 30.0, 1, None), &mut accounts, BalanceOperation::Revert).unwrap();
-        assert_eq!(balances(&accounts), vec![70.0]);
+        let accounts = vec![account(1)];
+        let changes = bill_changes(&bill("income", 3000, 1, None), &accounts, BalanceOperation::Revert).unwrap();
+        assert_eq!(changes, vec![change(1, -3000)]);
     }
 
     #[test]
     fn applying_a_transfer_moves_money_between_accounts() {
-        let mut accounts = vec![account(1, 100.0), account(2, 0.0)];
-        let mut changed =
-            apply_bill(&bill("transfer", 40.0, 1, Some(2)), &mut accounts, BalanceOperation::Apply).unwrap();
-        changed.sort();
-        assert_eq!(changed, vec![1, 2]);
-        assert_eq!(balances(&accounts), vec![60.0, 40.0]);
+        let accounts = vec![account(1), account(2)];
+        let changes =
+            bill_changes(&bill("transfer", 4000, 1, Some(2)), &accounts, BalanceOperation::Apply).unwrap();
+        assert_eq!(changes, vec![change(1, -4000), change(2, 4000)]);
     }
 
     #[test]
-    fn apply_then_revert_restores_balances() {
-        let mut accounts = vec![account(1, 100.0), account(2, 10.0)];
-        let b = bill("transfer", 25.5, 2, Some(1));
-        apply_bill(&b, &mut accounts, BalanceOperation::Apply).unwrap();
-        apply_bill(&b, &mut accounts, BalanceOperation::Revert).unwrap();
-        assert_eq!(balances(&accounts), vec![100.0, 10.0]);
+    fn revert_is_the_exact_opposite_of_apply() {
+        let accounts = vec![account(1), account(2)];
+        let b = bill("transfer", 2550, 2, Some(1));
+        let applied = bill_changes(&b, &accounts, BalanceOperation::Apply).unwrap();
+        let reverted = bill_changes(&b, &accounts, BalanceOperation::Revert).unwrap();
+        let negated: Vec<_> = applied.iter().map(|c| change(c.account_id, -c.delta)).collect();
+        assert_eq!(reverted, negated);
     }
 
     #[test]
     fn transfer_to_the_same_account_is_rejected() {
-        let mut accounts = vec![account(1, 100.0)];
-        let result = apply_bill(&bill("transfer", 10.0, 1, Some(1)), &mut accounts, BalanceOperation::Apply);
-        assert!(result.is_err());
-        assert_eq!(balances(&accounts), vec![100.0]);
+        let accounts = vec![account(1)];
+        assert!(bill_changes(&bill("transfer", 1000, 1, Some(1)), &accounts, BalanceOperation::Apply).is_err());
     }
 
     #[test]
     fn transfer_without_target_is_rejected() {
-        let mut accounts = vec![account(1, 100.0)];
-        let result = apply_bill(&bill("transfer", 10.0, 1, None), &mut accounts, BalanceOperation::Apply);
-        assert!(result.is_err());
+        let accounts = vec![account(1)];
+        assert!(bill_changes(&bill("transfer", 1000, 1, None), &accounts, BalanceOperation::Apply).is_err());
     }
 
     #[test]
-    fn applying_to_an_unknown_account_is_rejected_without_changes() {
-        let mut accounts = vec![account(1, 100.0)];
-        let result = apply_bill(&bill("transfer", 10.0, 1, Some(9)), &mut accounts, BalanceOperation::Apply);
-        assert!(result.is_err());
-        assert_eq!(balances(&accounts), vec![100.0]);
+    fn applying_to_an_unknown_account_is_rejected() {
+        let accounts = vec![account(1)];
+        assert!(bill_changes(&bill("transfer", 1000, 1, Some(9)), &accounts, BalanceOperation::Apply).is_err());
     }
 
     #[test]
     fn reverting_a_bill_of_a_deleted_account_is_allowed() {
-        let mut accounts = vec![account(2, 10.0)];
-        let changed =
-            apply_bill(&bill("transfer", 5.0, 1, Some(2)), &mut accounts, BalanceOperation::Revert).unwrap();
-        assert_eq!(changed, vec![2]);
-        assert_eq!(balances(&accounts), vec![5.0]);
+        let accounts = vec![account(2)];
+        let changes =
+            bill_changes(&bill("transfer", 500, 1, Some(2)), &accounts, BalanceOperation::Revert).unwrap();
+        assert_eq!(changes, vec![change(2, -500)]);
 
-        let changed = apply_bill(&bill("expense", 5.0, 1, None), &mut accounts, BalanceOperation::Revert).unwrap();
-        assert!(changed.is_empty());
+        let changes = bill_changes(&bill("expense", 500, 1, None), &accounts, BalanceOperation::Revert).unwrap();
+        assert!(changes.is_empty());
     }
 
     #[test]
     fn unknown_bill_type_is_rejected() {
-        let mut accounts = vec![account(1, 100.0)];
-        assert!(apply_bill(&bill("gift", 1.0, 1, None), &mut accounts, BalanceOperation::Apply).is_err());
+        let accounts = vec![account(1)];
+        assert!(bill_changes(&bill("gift", 100, 1, None), &accounts, BalanceOperation::Apply).is_err());
     }
 }

@@ -8,9 +8,16 @@ use crate::{
     JsonResult,
     controller::{bad_request, internal_error, not_found},
     model::{Account, Bill, User},
-    utils::auth_db::UserDao,
+    utils::{
+        auth_db::UserDao,
+        ledger::{FlowType, Posting, post},
+        money::{cents_to_yuan, yuan_to_cents},
+    },
 };
-use lib_sql::utils::{Matcher, Operator, Search};
+use lib_sql::{
+    traits::Error,
+    utils::{Matcher, Operator, Search},
+};
 
 // 创建账户请求结构体
 #[derive(Debug, Deserialize)]
@@ -64,13 +71,136 @@ impl From<Account> for AccountResponse {
             id: account.id,
             name: account.name,
             account_type: account.account_type,
-            balance: account.balance,
+            balance: cents_to_yuan(account.balance_cents),
             color: account.color,
             description: account.description,
             created_at: Calendar::from_timestamp(account.created_at as i64).format_datetime(),
             updated_at: Calendar::from_timestamp(account.updated_at as i64).format_datetime(),
         }
     }
+}
+
+/// 账户写操作中的错误
+#[derive(Debug)]
+pub(crate) enum AccountError {
+    Invalid(String),
+    NotFound,
+    Db(Error),
+}
+
+impl From<Error> for AccountError {
+    fn from(e: Error) -> Self {
+        AccountError::Db(e)
+    }
+}
+
+impl AccountError {
+    fn into_response(self, context: &str) -> HttpResponse {
+        match self {
+            AccountError::Invalid(msg) => bad_request(&msg),
+            AccountError::NotFound => not_found("Account not found"),
+            AccountError::Db(e) => internal_error(context, e),
+        }
+    }
+}
+
+fn parse_balance(balance: f64) -> Result<i64, AccountError> {
+    yuan_to_cents(balance).map_err(|_| AccountError::Invalid("Invalid balance".to_string()))
+}
+
+/// 创建账户：先以 0 余额建户，再通过一条期初流水写入初始余额
+pub(crate) fn create_account(dao: &UserDao, req: &CreateAccountRequest) -> Result<Account, AccountError> {
+    if req.name.trim().is_empty() {
+        return Err(AccountError::Invalid("Account name is required".to_string()));
+    }
+    let opening = parse_balance(req.balance)?;
+    dao.transaction(|| {
+        let now = Calendar::now();
+        let mut account = Account {
+            id: 0,
+            user_id: dao.user_id(),
+            name: req.name.trim().to_string(),
+            account_type: req.account_type.clone(),
+            balance_cents: 0,
+            color: req.color.clone(),
+            description: req.description.clone().unwrap_or_default(),
+            archived: 0,
+            created_at: now.timestamp() as i32,
+            updated_at: now.timestamp() as i32,
+        };
+        account.id = dao.add(account.clone())?;
+        post(dao, &mut account, &Posting::manual(FlowType::Opening, opening, "开户期初余额"))?;
+        Ok(account)
+    })
+}
+
+/// 修改账户：余额变化时不直接覆盖，而是按差额记一条「余额调整」流水
+pub(crate) fn update_account(
+    dao: &UserDao,
+    account_id: i32,
+    req: &UpdateAccountRequest,
+) -> Result<Account, AccountError> {
+    if req.name.as_ref().is_some_and(|n| n.trim().is_empty()) {
+        return Err(AccountError::Invalid("Account name cannot be empty".to_string()));
+    }
+    let target_balance = req.balance.map(parse_balance).transpose()?;
+    dao.transaction(|| {
+        let mut account = dao.get::<Account>(account_id)?.ok_or(AccountError::NotFound)?;
+        if let Some(name) = &req.name {
+            account.name = name.trim().to_string();
+        }
+        if let Some(account_type) = &req.account_type {
+            account.account_type = account_type.clone();
+        }
+        if let Some(color) = &req.color {
+            account.color = color.clone();
+        }
+        if let Some(description) = &req.description {
+            account.description = description.clone();
+        }
+        account.updated_at = Calendar::now().timestamp() as i32;
+
+        let delta = target_balance.map_or(0, |b| b - account.balance_cents);
+        if delta == 0 {
+            dao.set(account.clone())?;
+        } else {
+            // post 会连同上面的字段修改一起保存账户
+            post(dao, &mut account, &Posting::manual(FlowType::Adjust, delta, "编辑账户调整余额"))?;
+        }
+        Ok(account)
+    })
+}
+
+/// 删除（归档）账户：仍有有效账单时拒绝；账户及其流水保留，只是不再展示和使用。
+/// 检查与归档放在同一事务中，防止并发创建账单
+pub(crate) fn archive_account(dao: &UserDao, account_id: i32) -> Result<(), AccountError> {
+    dao.transaction(|| {
+        let mut account = dao.get::<Account>(account_id)?.ok_or(AccountError::NotFound)?;
+        let mut search = Search::new();
+        let mut related = Matcher::new();
+        related.or("account_id", Operator::Eq, account.id);
+        related.or("target_account_id", Operator::Eq, account.id);
+        search.matcher.and_matcher(related);
+        search.start = 0;
+        search.limit = 1;
+        dao.search::<Bill>(&mut search)?;
+        if search.total > 0 {
+            return Err(AccountError::Invalid(format!(
+                "该账户仍有 {} 条关联账单，请先删除或转移这些账单",
+                search.total
+            )));
+        }
+        account.archived = 1;
+        account.updated_at = Calendar::now().timestamp() as i32;
+        // 归档后账户不再计入总资产，剩余余额记一条清零流水，避免资产无痕消失
+        if account.balance_cents != 0 {
+            let delta = -account.balance_cents;
+            post(dao, &mut account, &Posting::manual(FlowType::Adjust, delta, "账户归档清零"))?;
+        } else {
+            dao.set(account)?;
+        }
+        Ok(())
+    })
 }
 
 fn open_dao(user: &User) -> Result<UserDao, HttpResponse> {
@@ -120,36 +250,13 @@ pub async fn handle_create_account(
     req: web::Json<CreateAccountRequest>,
     user: User,
 ) -> impl Responder {
-    if req.name.trim().is_empty() {
-        return bad_request("Account name is required");
-    }
-    if !req.balance.is_finite() {
-        return bad_request("Invalid balance");
-    }
     let dao = match open_dao(&user) {
         Ok(dao) => dao,
         Err(resp) => return resp,
     };
-
-    let now = Calendar::now().timestamp() as i32;
-    let mut new_account = Account {
-        id: 0,
-        user_id: user.id,
-        name: req.name.trim().to_string(),
-        account_type: req.account_type.clone(),
-        balance: req.balance,
-        color: req.color.clone(),
-        description: req.description.clone().unwrap_or_default(),
-        created_at: now,
-        updated_at: now,
-    };
-
-    match dao.add(new_account.clone()) {
-        Ok(id) => {
-            new_account.id = id;
-            HttpResponse::Ok().json(JsonResult::success(AccountResponse::from(new_account)))
-        }
-        Err(e) => internal_error("Failed to create account", e),
+    match create_account(&dao, &req) {
+        Ok(account) => HttpResponse::Ok().json(JsonResult::success(AccountResponse::from(account))),
+        Err(e) => e.into_response("Failed to create account"),
     }
 }
 
@@ -163,76 +270,21 @@ pub async fn handle_update_account(
         Ok(dao) => dao,
         Err(resp) => return resp,
     };
-    let mut account = match load_account(&dao, path.into_inner()) {
-        Ok(account) => account,
-        Err(resp) => return resp,
-    };
-
-    if let Some(name) = &req.name {
-        if name.trim().is_empty() {
-            return bad_request("Account name cannot be empty");
-        }
-        account.name = name.trim().to_string();
-    }
-    if let Some(account_type) = &req.account_type {
-        account.account_type = account_type.clone();
-    }
-    if let Some(balance) = req.balance {
-        if !balance.is_finite() {
-            return bad_request("Invalid balance");
-        }
-        account.balance = balance;
-    }
-    if let Some(color) = &req.color {
-        account.color = color.clone();
-    }
-    if let Some(description) = &req.description {
-        account.description = description.clone();
-    }
-    account.updated_at = Calendar::now().timestamp() as i32;
-
-    match dao.set(account.clone()) {
-        Ok(_) => HttpResponse::Ok().json(JsonResult::success(AccountResponse::from(account))),
-        Err(e) => internal_error("Failed to update account", e),
+    match update_account(&dao, path.into_inner(), &req) {
+        Ok(account) => HttpResponse::Ok().json(JsonResult::success(AccountResponse::from(account))),
+        Err(e) => e.into_response("Failed to update account"),
     }
 }
 
-// 2.5 删除账户
+// 2.5 删除账户（归档）
 pub async fn handle_delete_account(path: web::Path<i32>, user: User) -> impl Responder {
     let dao = match open_dao(&user) {
         Ok(dao) => dao,
         Err(resp) => return resp,
     };
-    let account = match load_account(&dao, path.into_inner()) {
-        Ok(account) => account,
-        Err(resp) => return resp,
-    };
-
-    // 仍有关联账单时拒绝删除，避免产生无法再修改/删除的孤儿账单。
-    // 检查与删除放在同一事务中，防止并发创建账单
-    let result = dao.transaction(|| -> Result<Result<(), i64>, lib_sql::traits::Error> {
-        let mut search = Search::new();
-        let mut related = Matcher::new();
-        related.or("account_id", Operator::Eq, account.id);
-        related.or("target_account_id", Operator::Eq, account.id);
-        search.matcher.and_matcher(related);
-        search.start = 0;
-        search.limit = 1;
-        dao.search::<Bill>(&mut search)?;
-        if search.total > 0 {
-            return Ok(Err(search.total));
-        }
-        dao.delete(account)?;
-        Ok(Ok(()))
-    });
-
-    match result {
-        Ok(Ok(())) => HttpResponse::Ok().json(JsonResult::<()>::default()),
-        Ok(Err(count)) => bad_request(&format!(
-            "该账户仍有 {} 条关联账单，请先删除或转移这些账单",
-            count
-        )),
-        Err(e) => internal_error("Failed to delete account", e),
+    match archive_account(&dao, path.into_inner()) {
+        Ok(()) => HttpResponse::Ok().json(JsonResult::<()>::default()),
+        Err(e) => e.into_response("Failed to delete account"),
     }
 }
 
@@ -244,7 +296,7 @@ pub async fn handle_get_account_balance(path: web::Path<i32>, user: User) -> imp
     };
     match load_account(&dao, path.into_inner()) {
         Ok(account) => HttpResponse::Ok().json(JsonResult::success(BalanceResponse {
-            balance: account.balance,
+            balance: cents_to_yuan(account.balance_cents),
         })),
         Err(resp) => resp,
     }
@@ -258,7 +310,7 @@ pub async fn handle_get_total_assets(user: User) -> impl Responder {
     };
     match dao.all::<Account>() {
         Ok(accounts) => {
-            let total = accounts.iter().map(|a| a.balance).sum();
+            let total = cents_to_yuan(accounts.iter().map(|a| a.balance_cents).sum());
             let accounts = accounts.into_iter().map(AccountResponse::from).collect();
             HttpResponse::Ok().json(JsonResult::success(AssetsResponse { total, accounts }))
         }

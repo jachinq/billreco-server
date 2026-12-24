@@ -6,17 +6,21 @@ use lib_sql::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::utils::auth::hash_password;
+use crate::utils::{
+    auth::hash_password,
+    money::{cents_to_yuan, legacy_yuan_to_cents},
+};
 
 pub fn init() -> Result<(), lib_sql::traits::Error> {
     let dao = Dao::new()?;
     init_table(&dao)?;
+    crate::migration::run(&dao)?;
     init_data(&dao)?;
     Ok(())
 }
 
-// 定义 init_table 函数，用于初始化数据库表
-fn init_table(dao: &Dao<SqliteConnection>) -> Result<(), lib_sql::traits::Error> {
+// 定义 init_table 函数，用于初始化数据库表（初始版本的表结构，后续变更统一走 migration）
+pub(crate) fn init_table(dao: &Dao<SqliteConnection>) -> Result<(), lib_sql::traits::Error> {
     dao.create_table(&init_table_user())?;
     dao.create_table(&init_table_account())?;
     dao.create_table(&init_table_asset_record())?;
@@ -134,9 +138,12 @@ pub struct Account {
     pub user_id: i32,
     pub name: String,
     pub account_type: String, // bank, cash, credit, alipay, wechat, other
-    pub balance: f64,
+    /// 余额（分），只能经由账户流水变更
+    pub balance_cents: i64,
     pub color: String,
     pub description: String,
+    /// 0 正常，1 已归档（软删除）
+    pub archived: i32,
     pub created_at: i32,
     pub updated_at: i32,
 }
@@ -158,8 +165,10 @@ impl Table for Account {
             "name",
             "account_type",
             "balance",
+            "balance_cents",
             "color",
             "description",
+            "archived",
             "created_at",
             "updated_at",
         ]
@@ -173,15 +182,22 @@ impl Table for Account {
         "accounts"
     }
 
+    fn soft_delete_column() -> Option<&'static str> {
+        Some("archived")
+    }
+
     fn from_json_object(v: &lib_json::object::JsonObject) -> Result<Self, lib_sql::traits::Error> {
         let mut account = Self::default();
         account.id = v.get_i32("id").unwrap_or(0);
         account.user_id = v.get_i32("user_id").unwrap_or(0);
         account.name = v.get_str("name").unwrap_or("").to_string();
         account.account_type = v.get_str("account_type").unwrap_or("").to_string();
-        account.balance = v.get_f64("balance").unwrap_or(0.0);
+        account.balance_cents = v
+            .get_i64("balance_cents")
+            .unwrap_or_else(|| legacy_yuan_to_cents(v.get_f64("balance").unwrap_or(0.0)));
         account.color = v.get_str("color").unwrap_or("").to_string();
         account.description = v.get_str("description").unwrap_or("").to_string();
+        account.archived = v.get_i32("archived").unwrap_or(0);
         account.created_at = v.get_i32("created_at").unwrap_or(0);
         account.updated_at = v.get_i32("updated_at").unwrap_or(0);
         Ok(account)
@@ -193,9 +209,12 @@ impl Table for Account {
         obj.set_i32("user_id", self.user_id);
         obj.set_str("name", &self.name);
         obj.set_str("account_type", &self.account_type);
-        obj.set_f64("balance", self.balance);
+        // 旧的 REAL 列同步写入，保证回退到旧版本时数据仍然可用
+        obj.set_f64("balance", cents_to_yuan(self.balance_cents));
+        obj.set_i64("balance_cents", self.balance_cents);
         obj.set_str("color", &self.color);
         obj.set_str("description", &self.description);
+        obj.set_i32("archived", self.archived);
         obj.set_i32("created_at", self.created_at);
         obj.set_i32("updated_at", self.updated_at);
         Ok(obj)
@@ -408,12 +427,15 @@ pub struct Bill {
     pub id: i32,
     pub user_id: i32,
     pub bill_type: String, // expense, income, transfer
-    pub amount: f64,
+    /// 金额（分），始终为正数
+    pub amount_cents: i64,
     pub category_id: Option<i32>,
     pub account_id: i32,
     pub target_account_id: Option<i32>,
     pub description: String,
-    pub date: String, // YYYY-MM-DD
+    pub date: String, // YYYY-MM-DD HH:MM:SS
+    /// 0 正常，1 已作废（软删除）
+    pub status: i32,
     pub created_at: i32,
     pub updated_at: i32,
 }
@@ -434,11 +456,13 @@ impl Table for Bill {
             "user_id",
             "bill_type",
             "amount",
+            "amount_cents",
             "category_id",
             "account_id",
             "target_account_id",
             "description",
             "date",
+            "status",
             "created_at",
             "updated_at",
         ]
@@ -452,15 +476,22 @@ impl Table for Bill {
         "bills"
     }
 
+    fn soft_delete_column() -> Option<&'static str> {
+        Some("status")
+    }
+
     fn from_json_object(v: &lib_json::object::JsonObject) -> Result<Self, lib_sql::traits::Error> {
         let mut bill = Self::default();
         bill.id = v.get_i32("id").unwrap_or(0);
         bill.user_id = v.get_i32("user_id").unwrap_or(0);
         bill.bill_type = v.get_str("bill_type").unwrap_or("").to_string();
-        bill.amount = v.get_f64("amount").unwrap_or(0.0);
-        bill.category_id = v.get_i32("category_id");
+        bill.amount_cents = v
+            .get_i64("amount_cents")
+            .unwrap_or_else(|| legacy_yuan_to_cents(v.get_f64("amount").unwrap_or(0.0)));
+        bill.status = v.get_i32("status").unwrap_or(0);
+        bill.category_id = v.get_i32("category_id").filter(|&id| id > 0);
         bill.account_id = v.get_i32("account_id").unwrap_or(0);
-        bill.target_account_id = v.get_i32("target_account_id");
+        bill.target_account_id = v.get_i32("target_account_id").filter(|&id| id > 0);
         bill.description = v.get_str("description").unwrap_or("").to_string();
         bill.date = v.get_str("date").unwrap_or("").to_string();
         bill.created_at = v.get_i32("created_at").unwrap_or(0);
@@ -473,7 +504,10 @@ impl Table for Bill {
         obj.set_i32("id", self.id);
         obj.set_i32("user_id", self.user_id);
         obj.set_str("bill_type", &self.bill_type);
-        obj.set_f64("amount", self.amount);
+        // 旧的 REAL 列同步写入，保证回退到旧版本时数据仍然可用
+        obj.set_f64("amount", cents_to_yuan(self.amount_cents));
+        obj.set_i64("amount_cents", self.amount_cents);
+        obj.set_i32("status", self.status);
         if let Some(category_id) = self.category_id {
             obj.set_i32("category_id", category_id);
         }
@@ -616,4 +650,208 @@ fn init_table_template() -> String {
             updated_at INTEGER NOT NULL
         )"#
     .to_string()
+}
+
+/// 账户流水：每一次余额变动一条，只追加，不修改、不删除
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccountFlow {
+    pub id: i32,
+    pub user_id: i32,
+    pub account_id: i32,
+    /// 账户内操作序号，从 1 递增，形成流水链
+    pub seq: i64,
+    /// opening / bill / reversal / adjust / migration
+    pub flow_type: String,
+    /// 变动金额（分），正为增加，负为减少
+    pub amount_cents: i64,
+    pub balance_before_cents: i64,
+    pub balance_after_cents: i64,
+    pub bill_id: Option<i32>,
+    /// 冲销的原流水 id（迁移前的账单没有原流水，为 None）
+    pub reversal_of: Option<i32>,
+    /// 业务日期 YYYY-MM-DD HH:MM:SS
+    pub biz_date: String,
+    /// normal / migration
+    pub source: String,
+    pub remark: String,
+    pub created_at: i64,
+}
+
+impl Table for AccountFlow {
+    fn id() -> &'static str {
+        "id"
+    }
+
+    fn id_auto_increase() -> bool {
+        true
+    }
+
+    fn columns() -> Vec<&'static str> {
+        vec![
+            "id",
+            "user_id",
+            "account_id",
+            "seq",
+            "flow_type",
+            "amount_cents",
+            "balance_before_cents",
+            "balance_after_cents",
+            "bill_id",
+            "reversal_of",
+            "biz_date",
+            "source",
+            "remark",
+            "created_at",
+        ]
+    }
+
+    fn id_value(&self) -> String {
+        self.id.to_string()
+    }
+
+    fn table_name() -> &'static str {
+        "account_flow"
+    }
+
+    fn from_json_object(v: &lib_json::object::JsonObject) -> Result<Self, lib_sql::traits::Error> {
+        Ok(Self {
+            id: v.get_i32("id").unwrap_or(0),
+            user_id: v.get_i32("user_id").unwrap_or(0),
+            account_id: v.get_i32("account_id").unwrap_or(0),
+            seq: v.get_i64("seq").unwrap_or(0),
+            flow_type: v.get_str("flow_type").unwrap_or("").to_string(),
+            amount_cents: v.get_i64("amount_cents").unwrap_or(0),
+            balance_before_cents: v.get_i64("balance_before_cents").unwrap_or(0),
+            balance_after_cents: v.get_i64("balance_after_cents").unwrap_or(0),
+            bill_id: v.get_i32("bill_id"),
+            reversal_of: v.get_i32("reversal_of"),
+            biz_date: v.get_str("biz_date").unwrap_or("").to_string(),
+            source: v.get_str("source").unwrap_or("").to_string(),
+            remark: v.get_str("remark").unwrap_or("").to_string(),
+            created_at: v.get_i64("created_at").unwrap_or(0),
+        })
+    }
+
+    fn to_json_object(&self) -> Result<lib_json::object::JsonObject, lib_sql::traits::Error> {
+        let mut obj = lib_json::object::JsonObject::new();
+        obj.set_i32("id", self.id);
+        obj.set_i32("user_id", self.user_id);
+        obj.set_i32("account_id", self.account_id);
+        obj.set_i64("seq", self.seq);
+        obj.set_str("flow_type", &self.flow_type);
+        obj.set_i64("amount_cents", self.amount_cents);
+        obj.set_i64("balance_before_cents", self.balance_before_cents);
+        obj.set_i64("balance_after_cents", self.balance_after_cents);
+        if let Some(bill_id) = self.bill_id {
+            obj.set_i32("bill_id", bill_id);
+        }
+        if let Some(reversal_of) = self.reversal_of {
+            obj.set_i32("reversal_of", reversal_of);
+        }
+        obj.set_str("biz_date", &self.biz_date);
+        obj.set_str("source", &self.source);
+        obj.set_str("remark", &self.remark);
+        obj.set_i64("created_at", self.created_at);
+        Ok(obj)
+    }
+}
+
+/// 账单变更审计：update / void 保存变更前快照，create 保存创建后快照
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct BillRevision {
+    pub id: i32,
+    pub user_id: i32,
+    pub bill_id: i32,
+    /// create / update / void
+    pub action: String,
+    /// 账单快照（JSON）
+    pub snapshot: String,
+    pub created_at: i64,
+}
+
+impl Table for BillRevision {
+    fn id() -> &'static str {
+        "id"
+    }
+
+    fn id_auto_increase() -> bool {
+        true
+    }
+
+    fn columns() -> Vec<&'static str> {
+        vec!["id", "user_id", "bill_id", "action", "snapshot", "created_at"]
+    }
+
+    fn id_value(&self) -> String {
+        self.id.to_string()
+    }
+
+    fn table_name() -> &'static str {
+        "bill_revision"
+    }
+
+    fn from_json_object(v: &lib_json::object::JsonObject) -> Result<Self, lib_sql::traits::Error> {
+        Ok(Self {
+            id: v.get_i32("id").unwrap_or(0),
+            user_id: v.get_i32("user_id").unwrap_or(0),
+            bill_id: v.get_i32("bill_id").unwrap_or(0),
+            action: v.get_str("action").unwrap_or("").to_string(),
+            snapshot: v.get_str("snapshot").unwrap_or("").to_string(),
+            created_at: v.get_i64("created_at").unwrap_or(0),
+        })
+    }
+
+    fn to_json_object(&self) -> Result<lib_json::object::JsonObject, lib_sql::traits::Error> {
+        let mut obj = lib_json::object::JsonObject::new();
+        obj.set_i32("id", self.id);
+        obj.set_i32("user_id", self.user_id);
+        obj.set_i32("bill_id", self.bill_id);
+        obj.set_str("action", &self.action);
+        obj.set_str("snapshot", &self.snapshot);
+        obj.set_i64("created_at", self.created_at);
+        Ok(obj)
+    }
+}
+
+/// 已执行的数据库迁移版本
+#[derive(Debug, Default, Clone)]
+pub struct SchemaVersion {
+    pub version: i32,
+    pub applied_at: i64,
+}
+
+impl Table for SchemaVersion {
+    fn id() -> &'static str {
+        "version"
+    }
+
+    fn id_auto_increase() -> bool {
+        false
+    }
+
+    fn columns() -> Vec<&'static str> {
+        vec!["version", "applied_at"]
+    }
+
+    fn id_value(&self) -> String {
+        self.version.to_string()
+    }
+
+    fn table_name() -> &'static str {
+        "schema_version"
+    }
+
+    fn from_json_object(v: &lib_json::object::JsonObject) -> Result<Self, lib_sql::traits::Error> {
+        Ok(Self {
+            version: v.get_i32("version").unwrap_or(0),
+            applied_at: v.get_i64("applied_at").unwrap_or(0),
+        })
+    }
+
+    fn to_json_object(&self) -> Result<lib_json::object::JsonObject, lib_sql::traits::Error> {
+        let mut obj = lib_json::object::JsonObject::new();
+        obj.set_i32("version", self.version);
+        obj.set_i64("applied_at", self.applied_at);
+        Ok(obj)
+    }
 }

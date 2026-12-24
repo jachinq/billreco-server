@@ -10,10 +10,12 @@ use serde::{Deserialize, Serialize};
 use crate::{
     JsonResult,
     controller::{bad_request, internal_error, not_found, optional_id, parse_pagination},
-    model::{Account, Bill, Category, User},
+    model::{Account, Bill, BillRevision, Category, User},
     utils::{
         auth_db::UserDao,
-        balance::{BILL_TYPES, BalanceOperation, apply_bill},
+        balance::{BILL_TYPES, BalanceOperation},
+        ledger::{PostError, post_bill},
+        money::{cents_to_yuan, yuan_to_cents},
     },
 };
 use lib_sql::{
@@ -137,7 +139,7 @@ impl From<Category> for CategoryInfo {
 
 /// 账单写操作中的错误
 #[derive(Debug)]
-enum BillError {
+pub(crate) enum BillError {
     /// 参数或业务规则不合法
     Invalid(String),
     /// 账单不存在
@@ -152,6 +154,15 @@ impl From<Error> for BillError {
     }
 }
 
+impl From<PostError> for BillError {
+    fn from(e: PostError) -> Self {
+        match e {
+            PostError::Invalid(msg) => BillError::Invalid(msg),
+            PostError::Db(e) => BillError::Db(e),
+        }
+    }
+}
+
 impl BillError {
     fn into_response(self, context: &str) -> HttpResponse {
         match self {
@@ -162,20 +173,23 @@ impl BillError {
     }
 }
 
-/// 计算账单对余额的影响并保存变化的账户（需在事务中调用）
-fn apply_and_save(
-    dao: &UserDao,
-    bill: &Bill,
-    accounts: &mut [Account],
-    op: BalanceOperation,
-) -> Result<(), BillError> {
-    let changed = apply_bill(bill, accounts, op).map_err(BillError::Invalid)?;
-    let now = Calendar::now().timestamp() as i32;
-    for account in accounts.iter_mut().filter(|a| changed.contains(&a.id)) {
-        account.updated_at = now;
-        dao.set(account.clone())?;
-    }
+/// 记录账单变更审计：update / void 传入变更前的账单，create 传入创建后的账单
+fn record_revision(dao: &UserDao, bill: &Bill, action: &str) -> Result<(), BillError> {
+    let snapshot = serde_json::to_string(bill)
+        .map_err(|e| BillError::Db(Error::ArgError(format!("serialize bill: {}", e))))?;
+    dao.add(BillRevision {
+        id: 0,
+        user_id: dao.user_id(),
+        bill_id: bill.id,
+        action: action.to_string(),
+        snapshot,
+        created_at: Calendar::now().timestamp(),
+    })?;
     Ok(())
+}
+
+fn parse_amount(amount: f64) -> Result<i64, BillError> {
+    yuan_to_cents(amount).map_err(BillError::Invalid)
 }
 
 /// 校验账单字段：类型、金额、分类归属；非转账账单清空目标账户。
@@ -188,7 +202,7 @@ fn validate_bill(
     if !BILL_TYPES.contains(&bill.bill_type.as_str()) {
         return Err(BillError::Invalid("Invalid bill type".to_string()));
     }
-    if !bill.amount.is_finite() || bill.amount <= 0.0 {
+    if bill.amount_cents <= 0 {
         return Err(BillError::Invalid("Amount must be greater than 0".to_string()));
     }
     if let Some(category_id) = bill.category_id
@@ -227,7 +241,7 @@ pub fn build_bill_response(
     BillResponse {
         id: bill.id,
         bill_type: bill.bill_type,
-        amount: bill.amount,
+        amount: cents_to_yuan(bill.amount_cents),
         category_id: bill.category_id,
         category: category.map(|c| CategoryInfo::from(c.clone())),
         account_id: bill.account_id,
@@ -348,55 +362,37 @@ pub async fn handle_get_bill(path: web::Path<i32>, user: User) -> impl Responder
     }
 }
 
-// 4.3 创建账单
-pub async fn handle_create_bill(req: web::Json<CreateBillRequest>, user: User) -> impl Responder {
-    let dao = match open_dao(&user) {
-        Ok(dao) => dao,
-        Err(resp) => return resp,
-    };
-
-    let result = dao.transaction(|| -> Result<Bill, BillError> {
+/// 创建账单：写入账单、按账单入账生成流水、记录审计（在一个事务中完成）
+pub(crate) fn create_bill(dao: &UserDao, req: &CreateBillRequest) -> Result<Bill, BillError> {
+    dao.transaction(|| -> Result<Bill, BillError> {
         let now = Calendar::now().timestamp() as i32;
         let mut bill = Bill {
             id: 0,
-            user_id: user.id,
+            user_id: dao.user_id(),
             bill_type: req.bill_type.clone(),
-            amount: req.amount,
+            amount_cents: parse_amount(req.amount)?,
             category_id: optional_id(req.category_id),
             account_id: req.account_id,
             target_account_id: optional_id(req.target_account_id),
             description: req.description.clone().unwrap_or_default(),
             date: normalize_date(&req.date)?,
+            status: 0,
             created_at: now,
             updated_at: now,
         };
-        validate_bill(&dao, &mut bill, None)?;
+        validate_bill(dao, &mut bill, None)?;
 
         let mut accounts = dao.all::<Account>()?;
-        apply_and_save(&dao, &bill, &mut accounts, BalanceOperation::Apply)?;
         bill.id = dao.add(bill.clone())?;
+        post_bill(dao, &bill, &mut accounts, BalanceOperation::Apply, "")?;
+        record_revision(dao, &bill, "create")?;
         Ok(bill)
-    });
-
-    match result {
-        Ok(bill) => bill_response(&dao, bill),
-        Err(e) => e.into_response("Failed to create bill"),
-    }
+    })
 }
 
-// 4.4 更新账单
-pub async fn handle_update_bill(
-    path: web::Path<i32>,
-    req: web::Json<UpdateBillRequest>,
-    user: User,
-) -> impl Responder {
-    let bill_id = path.into_inner();
-    let dao = match open_dao(&user) {
-        Ok(dao) => dao,
-        Err(resp) => return resp,
-    };
-
-    let result = dao.transaction(|| -> Result<Bill, BillError> {
+/// 修改账单：影响余额时先冲销旧版本、再按新版本入账；无论是否影响余额都记录变更前快照
+pub(crate) fn update_bill(dao: &UserDao, bill_id: i32, req: &UpdateBillRequest) -> Result<Bill, BillError> {
+    dao.transaction(|| -> Result<Bill, BillError> {
         let original = dao.get::<Bill>(bill_id)?.ok_or(BillError::NotFound)?;
 
         let mut updated = original.clone();
@@ -405,7 +401,7 @@ pub async fn handle_update_bill(
             updated.bill_type = bill_type.clone();
         }
         if let Some(amount) = req.amount {
-            updated.amount = amount;
+            updated.amount_cents = parse_amount(amount)?;
         }
         // 客户端传 0 表示未选择，视为清空
         if let Some(category_id) = req.category_id {
@@ -423,51 +419,96 @@ pub async fn handle_update_bill(
         if let Some(date) = &req.date {
             updated.date = normalize_date(date)?;
         }
-        validate_bill(&dao, &mut updated, original.category_id)?;
+        validate_bill(dao, &mut updated, original.category_id)?;
 
+        record_revision(dao, &original, "update")?;
         let affects_balance = updated.bill_type != original.bill_type
-            || updated.amount != original.amount
+            || updated.amount_cents != original.amount_cents
             || updated.account_id != original.account_id
             || updated.target_account_id != original.target_account_id;
         if affects_balance {
             let mut accounts = dao.all::<Account>()?;
-            apply_and_save(&dao, &original, &mut accounts, BalanceOperation::Revert)?;
-            apply_and_save(&dao, &updated, &mut accounts, BalanceOperation::Apply)?;
+            post_bill(dao, &original, &mut accounts, BalanceOperation::Revert, "账单修改冲销")?;
+            post_bill(dao, &updated, &mut accounts, BalanceOperation::Apply, "账单修改入账")?;
         }
         dao.set(updated.clone())?;
         Ok(updated)
-    });
+    })
+}
 
-    match result {
+/// 作废账单：冲销其对余额的影响并标记为已作废（需在事务中调用）
+fn void_bill_in_tx(dao: &UserDao, bill_id: i32) -> Result<(), BillError> {
+    let mut bill = dao.get::<Bill>(bill_id)?.ok_or(BillError::NotFound)?;
+    record_revision(dao, &bill, "void")?;
+    let mut accounts = dao.all::<Account>()?;
+    post_bill(dao, &bill, &mut accounts, BalanceOperation::Revert, "账单作废冲销")?;
+    bill.status = 1;
+    bill.updated_at = Calendar::now().timestamp() as i32;
+    dao.set(bill)?;
+    Ok(())
+}
+
+/// 作废单个账单
+pub(crate) fn void_bill(dao: &UserDao, bill_id: i32) -> Result<(), BillError> {
+    dao.transaction(|| void_bill_in_tx(dao, bill_id))
+}
+
+/// 批量作废账单：全部成功或全部回滚，不存在的账单跳过。返回实际作废的数量
+pub(crate) fn void_bills(dao: &UserDao, bill_ids: &[i32]) -> Result<usize, BillError> {
+    dao.transaction(|| {
+        let mut count = 0;
+        for bill_id in bill_ids {
+            match void_bill_in_tx(dao, *bill_id) {
+                Ok(()) => count += 1,
+                Err(BillError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(count)
+    })
+}
+
+// 4.3 创建账单
+pub async fn handle_create_bill(req: web::Json<CreateBillRequest>, user: User) -> impl Responder {
+    let dao = match open_dao(&user) {
+        Ok(dao) => dao,
+        Err(resp) => return resp,
+    };
+    match create_bill(&dao, &req) {
+        Ok(bill) => bill_response(&dao, bill),
+        Err(e) => e.into_response("Failed to create bill"),
+    }
+}
+
+// 4.4 更新账单
+pub async fn handle_update_bill(
+    path: web::Path<i32>,
+    req: web::Json<UpdateBillRequest>,
+    user: User,
+) -> impl Responder {
+    let dao = match open_dao(&user) {
+        Ok(dao) => dao,
+        Err(resp) => return resp,
+    };
+    match update_bill(&dao, path.into_inner(), &req) {
         Ok(bill) => bill_response(&dao, bill),
         Err(e) => e.into_response("Failed to update bill"),
     }
 }
 
-/// 回滚账单对余额的影响并删除账单（在一个事务中完成）
-fn delete_bill(dao: &UserDao, bill_id: i32) -> Result<(), BillError> {
-    dao.transaction(|| {
-        let bill = dao.get::<Bill>(bill_id)?.ok_or(BillError::NotFound)?;
-        let mut accounts = dao.all::<Account>()?;
-        apply_and_save(dao, &bill, &mut accounts, BalanceOperation::Revert)?;
-        dao.delete(bill)?;
-        Ok(())
-    })
-}
-
-// 4.5 删除账单
+// 4.5 删除账单（作废，保留记录和流水）
 pub async fn handle_delete_bill(path: web::Path<i32>, user: User) -> impl Responder {
     let dao = match open_dao(&user) {
         Ok(dao) => dao,
         Err(resp) => return resp,
     };
-    match delete_bill(&dao, path.into_inner()) {
+    match void_bill(&dao, path.into_inner()) {
         Ok(()) => HttpResponse::Ok().json(JsonResult::<()>::default()),
         Err(e) => e.into_response("Failed to delete bill"),
     }
 }
 
-// 4.6 批量删除账单
+// 4.6 批量删除账单（作废，整体原子）
 pub async fn handle_batch_delete_bills(
     req: web::Json<BatchDeleteRequest>,
     user: User,
@@ -476,31 +517,16 @@ pub async fn handle_batch_delete_bills(
         Ok(dao) => dao,
         Err(resp) => return resp,
     };
-
-    let mut deleted_count = 0;
-    let mut failed_bills = Vec::new();
-    for bill_id in &req.ids {
-        match delete_bill(&dao, *bill_id) {
-            Ok(()) => deleted_count += 1,
-            Err(BillError::NotFound) => {}
-            Err(e) => {
-                log::log_err(&format!("Failed to delete bill {}: {:?}", bill_id, e));
-                failed_bills.push(*bill_id);
-            }
+    match void_bills(&dao, &req.ids) {
+        Ok(count) => HttpResponse::Ok().json(JsonResult::success(format!(
+            "Successfully deleted {} bills",
+            count
+        ))),
+        Err(e) => {
+            log::log_err(&format!("Failed to delete bills {:?}: {:?}", req.ids, e));
+            e.into_response("Failed to delete bills")
         }
     }
-
-    let message = if failed_bills.is_empty() {
-        format!("Successfully deleted {} bills", deleted_count)
-    } else {
-        format!(
-            "Deleted {} bills, failed to delete {} bills (IDs: {:?})",
-            deleted_count,
-            failed_bills.len(),
-            failed_bills
-        )
-    };
-    HttpResponse::Ok().json(JsonResult::success(message))
 }
 
 /// 查询账单并构建响应
@@ -539,7 +565,7 @@ pub async fn handle_top_bills(
         let mut search = build_search(&query, &dao)?;
         search.start = 0;
         search.limit = limit;
-        search.sort.insert(0, "amount", true);
+        search.sort.insert(0, "amount_cents", true);
         search.matcher.and("bill_type", Operator::Eq, bill_type);
         search_responses(&dao, &mut search, &accounts, &categories)
     };
@@ -575,11 +601,13 @@ pub async fn handle_search_bills(
     let categories = dao.all::<Category>().unwrap_or_default();
 
     let sum = |bill_type: &str| -> f64 {
-        bills
-            .iter()
-            .filter(|b| b.bill_type == bill_type)
-            .map(|b| b.amount)
-            .sum()
+        cents_to_yuan(
+            bills
+                .iter()
+                .filter(|b| b.bill_type == bill_type)
+                .map(|b| b.amount_cents)
+                .sum(),
+        )
     };
     let stats = SearchStats {
         total: search.total,

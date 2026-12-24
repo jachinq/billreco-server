@@ -14,7 +14,10 @@ use crate::{
         internal_error,
     },
     model::{Account, AccountRecord, Bill, Category, User},
-    utils::auth_db::UserDao,
+    utils::{
+        auth_db::UserDao,
+        money::{cents_to_yuan, legacy_yuan_to_cents},
+    },
 };
 use lib_sql::{
     traits::Error,
@@ -101,8 +104,9 @@ pub(crate) fn trend_window(end: &Calendar, days: i32) -> (String, String, Vec<St
     )
 }
 
-fn sum_by_type<'a>(bills: impl Iterator<Item = &'a Bill> + Clone, bill_type: &str) -> f64 {
-    bills.filter(|b| b.bill_type == bill_type).map(|b| b.amount).sum()
+/// 按类型汇总金额（分）
+fn sum_by_type<'a>(bills: impl Iterator<Item = &'a Bill> + Clone, bill_type: &str) -> i64 {
+    bills.filter(|b| b.bill_type == bill_type).map(|b| b.amount_cents).sum()
 }
 
 fn open_dao(user: &User) -> Result<UserDao, HttpResponse> {
@@ -139,9 +143,9 @@ fn monthly_stats(year: i32, months: u32, bills: &[Bill]) -> Vec<MonthlyStat> {
             let income = sum_by_type(month_bills, "income");
             MonthlyStat {
                 month: month_str,
-                expense,
-                income,
-                balance: income - expense,
+                expense: cents_to_yuan(expense),
+                income: cents_to_yuan(income),
+                balance: cents_to_yuan(income - expense),
             }
         })
         .collect()
@@ -150,19 +154,19 @@ fn monthly_stats(year: i32, months: u32, bills: &[Bill]) -> Vec<MonthlyStat> {
 fn build_stat(
     category: (i32, Option<i32>, &str, &str),
     mut bills: Vec<Bill>,
-    total_amount: f64,
+    total_amount: i64,
     accounts: &[Account],
     categories: &[Category],
 ) -> CategoryStat {
     let (category_id, parent_id, name, color) = category;
-    let amount: f64 = bills.iter().map(|b| b.amount).sum();
-    bills.sort_by(|a, b| b.amount.partial_cmp(&a.amount).unwrap_or(Ordering::Equal));
+    let amount: i64 = bills.iter().map(|b| b.amount_cents).sum();
+    bills.sort_by(|a, b| b.amount_cents.cmp(&a.amount_cents));
     CategoryStat {
         parent_category_id: parent_id.unwrap_or(0),
         category_id,
         category_name: name.to_string(),
-        amount,
-        percentage: format!("{:.0}%", (amount / total_amount) * 100.0),
+        amount: cents_to_yuan(amount),
+        percentage: format!("{:.0}%", (amount as f64 / total_amount as f64) * 100.0),
         color: color.to_string(),
         bills: bills
             .into_iter()
@@ -219,11 +223,11 @@ fn calculate_category_stats(
         })
         .collect();
 
-    let total_amount: f64 = grouped
+    let total_amount: i64 = grouped
         .iter()
-        .flat_map(|(_, bills)| bills.iter().map(|b| b.amount))
+        .flat_map(|(_, bills)| bills.iter().map(|b| b.amount_cents))
         .sum();
-    if total_amount == 0.0 {
+    if total_amount == 0 {
         return Vec::new();
     }
 
@@ -302,8 +306,8 @@ pub async fn handle_trend_statistics(
         .map(|date| {
             let day_bills = bills.iter().filter(|b| b.date.starts_with(&date));
             DailyStat {
-                expense: sum_by_type(day_bills.clone(), "expense"),
-                income: sum_by_type(day_bills, "income"),
+                expense: cents_to_yuan(sum_by_type(day_bills.clone(), "expense")),
+                income: cents_to_yuan(sum_by_type(day_bills, "income")),
                 date,
             }
         })
@@ -366,9 +370,9 @@ pub async fn handle_overview_statistics(
     let expense = sum_by_type(bills.iter(), "expense");
     let income = sum_by_type(bills.iter(), "income");
     HttpResponse::Ok().json(JsonResult::success(CurrentMonthResponse {
-        expense,
-        income,
-        balance: income - expense,
+        expense: cents_to_yuan(expense),
+        income: cents_to_yuan(income),
+        balance: cents_to_yuan(income - expense),
         bill_count: bills.len(),
     }))
 }
@@ -393,9 +397,9 @@ pub async fn handle_yearly_statistics(
     let total_expense = sum_by_type(bills.iter(), "expense");
     let total_income = sum_by_type(bills.iter(), "income");
     HttpResponse::Ok().json(JsonResult::success(YearlyResponse {
-        total_expense,
-        total_income,
-        balance: total_income - total_expense,
+        total_expense: cents_to_yuan(total_expense),
+        total_income: cents_to_yuan(total_income),
+        balance: cents_to_yuan(total_income - total_expense),
         monthly_data: monthly_stats(year, 12, &bills),
         top_categories: calculate_category_stats(&bills, &categories, &accounts, "expense", true),
     }))
@@ -422,7 +426,7 @@ pub async fn handle_monthly_asset_statistics(user: User) -> impl Responder {
                 .cloned()
                 .collect();
             MonthlyAssetStat {
-                balance: accounts.iter().map(|a| a.balance).sum(),
+                balance: cents_to_yuan(accounts.iter().map(|a| legacy_yuan_to_cents(a.balance)).sum()),
                 month: month_key,
                 accounts,
             }

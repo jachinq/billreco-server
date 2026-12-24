@@ -22,6 +22,22 @@ impl UserDao {
         })
     }
 
+    /// 使用指定的连接创建（测试中传入内存数据库）
+    #[cfg(test)]
+    pub fn with_dao(user_id: i32, dao: Dao<SqliteConnection>) -> Self {
+        UserDao { user_id, dao }
+    }
+
+    /// 底层连接（测试中用于不限用户的校验）
+    #[cfg(test)]
+    pub fn inner(&self) -> &Dao<SqliteConnection> {
+        &self.dao
+    }
+
+    pub fn user_id(&self) -> i32 {
+        self.user_id
+    }
+
     fn owner(&self) -> Matcher {
         let mut matcher = Matcher::new();
         matcher.and("user_id", Operator::Eq, self.user_id);
@@ -33,9 +49,12 @@ impl UserDao {
         self.search(&mut Search::new())
     }
 
-    // 根据指定条件，返回当前用户对应的筛选数据
+    // 根据指定条件，返回当前用户对应的筛选数据（自动排除已软删除的数据）
     pub fn search<T: Table>(&self, search: &mut Search) -> Result<Vec<T>, Error> {
         search.matcher.and("user_id", Operator::Eq, self.user_id);
+        if let Some(column) = T::soft_delete_column() {
+            search.matcher.and(column, Operator::Eq, 0);
+        }
         self.dao.list(search)
     }
 
@@ -57,7 +76,8 @@ impl UserDao {
         self.dao.set_where(item, &self.owner())
     }
 
-    /// 删除数据，仅当记录属于当前用户时生效，返回受影响行数
+    /// 删除数据，仅当记录属于当前用户时生效，返回受影响行数。
+    /// 账单、账户、流水等账务数据不要物理删除
     pub fn delete<T: Table>(&self, item: T) -> Result<usize, Error> {
         self.dao.delete_where(item, &self.owner())
     }

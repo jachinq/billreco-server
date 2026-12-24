@@ -14,7 +14,10 @@ use std::io;
 
 mod controller;
 mod job;
+#[cfg(test)]
+mod ledger_tests;
 mod middleware;
+mod migration;
 mod model;
 mod utils;
 

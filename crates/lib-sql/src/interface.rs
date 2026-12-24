@@ -146,6 +146,11 @@ impl Dao<Connection> {
 
     /// 执行建表等 DDL 语句（仅限内部固定 sql，不可拼接外部输入）
     pub fn create_table(&self, sql: &str) -> Result<(), Error> {
+        self.execute(sql)
+    }
+
+    /// 执行不带参数的任意 sql（DDL / 数据迁移等，仅限内部固定 sql，不可拼接外部输入）
+    pub fn execute(&self, sql: &str) -> Result<(), Error> {
         self.connect
             .execute(sql)
             .map_err(|e| Error::SqlError(e.to_string()))

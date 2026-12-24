@@ -104,6 +104,12 @@ pub trait Table: Sized {
     /// // Ok(obj)
     /// ```
     fn to_json_object(&self) -> Result<JsonObject, Error>;
+
+    /// 软删除标记字段：返回 Some(列名) 时，该列非 0 的行视为已删除，
+    /// 由上层的数据访问封装在查询时自动过滤。默认不启用软删除
+    fn soft_delete_column() -> Option<&'static str> {
+        None
+    }
 }
 
 /// 为不同数据库提供通用的接口
