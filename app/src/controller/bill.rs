@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     JsonResult,
-    controller::{bad_request, internal_error, not_found, parse_pagination},
+    controller::{bad_request, internal_error, not_found, optional_id, parse_pagination},
     model::{Account, Bill, Category, User},
     utils::{
         auth_db::UserDao,
@@ -178,8 +178,13 @@ fn apply_and_save(
     Ok(())
 }
 
-/// 校验账单字段：类型、金额、分类归属；非转账账单清空目标账户
-fn validate_bill(dao: &UserDao, bill: &mut Bill) -> Result<(), BillError> {
+/// 校验账单字段：类型、金额、分类归属；非转账账单清空目标账户。
+/// 分类只在与 `original_category` 不同时校验，避免分类被删除后旧账单无法再编辑
+fn validate_bill(
+    dao: &UserDao,
+    bill: &mut Bill,
+    original_category: Option<i32>,
+) -> Result<(), BillError> {
     if !BILL_TYPES.contains(&bill.bill_type.as_str()) {
         return Err(BillError::Invalid("Invalid bill type".to_string()));
     }
@@ -187,6 +192,7 @@ fn validate_bill(dao: &UserDao, bill: &mut Bill) -> Result<(), BillError> {
         return Err(BillError::Invalid("Amount must be greater than 0".to_string()));
     }
     if let Some(category_id) = bill.category_id
+        && bill.category_id != original_category
         && dao.get::<Category>(category_id)?.is_none()
     {
         return Err(BillError::Invalid("Category not found".to_string()));
@@ -356,15 +362,15 @@ pub async fn handle_create_bill(req: web::Json<CreateBillRequest>, user: User) -
             user_id: user.id,
             bill_type: req.bill_type.clone(),
             amount: req.amount,
-            category_id: req.category_id,
+            category_id: optional_id(req.category_id),
             account_id: req.account_id,
-            target_account_id: req.target_account_id,
+            target_account_id: optional_id(req.target_account_id),
             description: req.description.clone().unwrap_or_default(),
             date: normalize_date(&req.date)?,
             created_at: now,
             updated_at: now,
         };
-        validate_bill(&dao, &mut bill)?;
+        validate_bill(&dao, &mut bill, None)?;
 
         let mut accounts = dao.all::<Account>()?;
         apply_and_save(&dao, &bill, &mut accounts, BalanceOperation::Apply)?;
@@ -401,14 +407,15 @@ pub async fn handle_update_bill(
         if let Some(amount) = req.amount {
             updated.amount = amount;
         }
+        // 客户端传 0 表示未选择，视为清空
         if let Some(category_id) = req.category_id {
-            updated.category_id = Some(category_id);
+            updated.category_id = optional_id(Some(category_id));
         }
         if let Some(account_id) = req.account_id {
             updated.account_id = account_id;
         }
         if let Some(target_account_id) = req.target_account_id {
-            updated.target_account_id = Some(target_account_id);
+            updated.target_account_id = optional_id(Some(target_account_id));
         }
         if let Some(description) = &req.description {
             updated.description = description.clone();
@@ -416,7 +423,7 @@ pub async fn handle_update_bill(
         if let Some(date) = &req.date {
             updated.date = normalize_date(date)?;
         }
-        validate_bill(&dao, &mut updated)?;
+        validate_bill(&dao, &mut updated, original.category_id)?;
 
         let affects_balance = updated.bill_type != original.bill_type
             || updated.amount != original.amount

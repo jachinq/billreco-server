@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::{JsonResult, model::User};
 
 const ISSUER: &str = "billreco";
-/// 普通登录 token 有效期：1 小时
-pub const EXPIRE_SECS: i64 = 3600;
+/// 普通登录 token 有效期：7 天
+pub const EXPIRE_SECS: i64 = 3600 * 24 * 7;
 /// "记住我" token 有效期：365 天
 pub const REMEMBER_EXPIRE_SECS: i64 = 3600 * 24 * 365;
 
@@ -127,11 +127,11 @@ mod tests {
     }
 
     #[test]
-    fn expiry_is_one_hour_or_one_year_in_seconds() {
+    fn expiry_is_seven_days_or_one_year_in_seconds() {
         let codec = JwtCodec::new(b"test-secret-test-secret-test-secret");
         let t = now();
         let short = codec.verify(&codec.issue(1, false, t).unwrap()).unwrap();
-        assert_eq!(short.exp - t, 3600);
+        assert_eq!(short.exp - t, 7 * 24 * 3600);
         let long = codec.verify(&codec.issue(1, true, t).unwrap()).unwrap();
         assert_eq!(long.exp - t, 365 * 24 * 3600);
     }
@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn expired_token_is_rejected() {
         let codec = JwtCodec::new(b"test-secret-test-secret-test-secret");
-        let token = codec.issue(1, false, now() - 2 * 3600).unwrap();
+        let token = codec.issue(1, false, now() - 8 * 24 * 3600).unwrap();
         assert!(codec.verify(&token).is_err());
     }
 

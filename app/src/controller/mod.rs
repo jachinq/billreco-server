@@ -46,3 +46,25 @@ pub(crate) fn parse_pagination(
         .clamp(1, max_size);
     (page, page_size)
 }
+
+/// 规范化可选的关联 id：客户端用 0（或负数）表示"未选择"，统一视为 None
+pub(crate) fn optional_id(id: Option<i32>) -> Option<i32> {
+    id.filter(|&id| id > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::optional_id;
+
+    #[test]
+    fn zero_or_negative_id_means_not_selected() {
+        assert_eq!(optional_id(Some(0)), None);
+        assert_eq!(optional_id(Some(-1)), None);
+    }
+
+    #[test]
+    fn positive_id_and_none_are_kept() {
+        assert_eq!(optional_id(Some(12)), Some(12));
+        assert_eq!(optional_id(None), None);
+    }
+}

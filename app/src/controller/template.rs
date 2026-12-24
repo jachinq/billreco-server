@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::{
     JsonResult,
-    controller::{bad_request, internal_error, not_found, parse_pagination},
+    controller::{bad_request, internal_error, not_found, optional_id, parse_pagination},
     model::{Account, Category, Template, User},
     utils::{auth_db::UserDao, balance::BILL_TYPES},
 };
@@ -147,8 +147,13 @@ fn load_templates(
         .map_err(|e| internal_error("Database error", e))
 }
 
-/// 校验模板引用的分类、账户都属于当前用户
-fn validate_template(dao: &UserDao, template: &mut Template) -> Result<(), HttpResponse> {
+/// 校验模板引用的分类、账户都属于当前用户。
+/// 只校验相对 `original` 发生变化的引用，避免关联数据被删除后旧模板无法再编辑
+fn validate_template(
+    dao: &UserDao,
+    template: &mut Template,
+    original: Option<&Template>,
+) -> Result<(), HttpResponse> {
     if template.name.trim().is_empty() {
         return Err(bad_request("Template name is required"));
     }
@@ -166,13 +171,16 @@ fn validate_template(dao: &UserDao, template: &mut Template) -> Result<(), HttpR
         Ok(false) => Err(bad_request(message)),
         Err(e) => Err(internal_error("Database error", e)),
     };
-    if let Some(id) = template.category_id {
+    let changed = |current: Option<i32>, before: fn(&Template) -> Option<i32>| {
+        current.filter(|_| original.is_none_or(|o| before(o) != current))
+    };
+    if let Some(id) = changed(template.category_id, |t| t.category_id) {
         check(dao.get::<Category>(id).map(|c| c.is_some()), "Category not found")?;
     }
-    if let Some(id) = template.account_id {
+    if let Some(id) = changed(template.account_id, |t| t.account_id) {
         check(dao.get::<Account>(id).map(|a| a.is_some()), "Account not found")?;
     }
-    if let Some(id) = template.target_account_id {
+    if let Some(id) = changed(template.target_account_id, |t| t.target_account_id) {
         check(dao.get::<Account>(id).map(|a| a.is_some()), "Target account not found")?;
     }
     Ok(())
@@ -263,13 +271,13 @@ pub async fn handle_create_template(
         description: req.description.clone(),
         bill_type: req.bill_type.clone(),
         amount: req.amount,
-        category_id: req.category_id,
-        account_id: req.account_id,
-        target_account_id: req.target_account_id,
+        category_id: optional_id(req.category_id),
+        account_id: optional_id(req.account_id),
+        target_account_id: optional_id(req.target_account_id),
         created_at: now,
         updated_at: now,
     };
-    if let Err(resp) = validate_template(&dao, &mut template) {
+    if let Err(resp) = validate_template(&dao, &mut template, None) {
         return resp;
     }
 
@@ -298,6 +306,7 @@ pub async fn handle_update_template(
         Err(e) => return internal_error("Database error", e),
     };
 
+    let original = template.clone();
     if let Some(name) = &req.name {
         template.name = name.trim().to_string();
     }
@@ -310,16 +319,17 @@ pub async fn handle_update_template(
     if let Some(amount) = req.amount {
         template.amount = Some(amount);
     }
+    // 客户端传 0 表示未选择，视为清空
     if let Some(category_id) = req.category_id {
-        template.category_id = Some(category_id);
+        template.category_id = optional_id(Some(category_id));
     }
     if let Some(account_id) = req.account_id {
-        template.account_id = Some(account_id);
+        template.account_id = optional_id(Some(account_id));
     }
     if let Some(target_account_id) = req.target_account_id {
-        template.target_account_id = Some(target_account_id);
+        template.target_account_id = optional_id(Some(target_account_id));
     }
-    if let Err(resp) = validate_template(&dao, &mut template) {
+    if let Err(resp) = validate_template(&dao, &mut template, Some(&original)) {
         return resp;
     }
     template.updated_at = Calendar::now().timestamp() as i32;
