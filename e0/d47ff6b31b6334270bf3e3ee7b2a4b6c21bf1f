@@ -1,0 +1,14 @@
+app/src/controller/bill.rs
+  h_265aca826d0575 338-343,615-619
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e0d47ff6b31b6334270bf3e3ee7b2a4b6c21bf1f",
+  "prompts": {},
+  "humans": {
+    "h_265aca826d0575": {
+      "author": "Jachin <jachinq@163.com>"
+    }
+  }
+}
