@@ -58,6 +58,12 @@ impl UserDao {
         self.dao.list(search)
     }
 
+    /// 根据指定条件返回当前用户对应的筛选数据（包含已软删除的记录，用于流水关联已作废账单等只读场景）
+    pub fn search_including_deleted<T: Table>(&self, search: &mut Search) -> Result<Vec<T>, Error> {
+        search.matcher.and("user_id", Operator::Eq, self.user_id);
+        self.dao.list(search)
+    }
+
     /// 按主键获取当前用户的一条数据，不存在或不属于当前用户时返回 None
     pub fn get<T: Table>(&self, id: i32) -> Result<Option<T>, Error> {
         let mut search = Search::new();

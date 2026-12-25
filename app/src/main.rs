@@ -107,6 +107,7 @@ async fn main() -> io::Result<()> {
             .route("/api/accounts/{id}", web::put().to(handle_update_account))
             .route("/api/accounts/{id}", web::delete().to(handle_delete_account))
             .route("/api/accounts/{id}/balance", web::get().to(handle_get_account_balance))
+            .route("/api/flows", web::get().to(handle_list_account_flows))
 
             // 分类相关路由
             .route("/api/categories", web::get().to(handle_list_categories))

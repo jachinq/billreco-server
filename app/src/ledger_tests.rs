@@ -1,5 +1,7 @@
 //! 账务流程测试：在内存数据库上走完整的账户 / 账单写操作，校验流水链、余额和审计记录
 
+use std::collections::HashMap;
+
 use lib_sql::{
     SqliteConnection,
     sources::Dao,
@@ -10,7 +12,8 @@ use lib_sql::{
 use crate::{
     controller::{
         account::{
-            CreateAccountRequest, UpdateAccountRequest, archive_account, create_account, update_account,
+            AccountError, CreateAccountRequest, UpdateAccountRequest, archive_account, create_account,
+            list_account_flows, update_account,
         },
         bill::{BillError, CreateBillRequest, UpdateBillRequest, create_bill, update_bill, void_bill, void_bills},
     },
@@ -314,4 +317,98 @@ fn bills_from_before_migration_can_still_be_edited() {
         vec![("migration", 7000, 7000, None), ("reversal", 3000, 10000, None)]
     );
     assert_consistent(&dao);
+}
+
+#[test]
+fn list_account_flows_supports_global_archived_bill_trace_and_chain_check() {
+    let dao = user_dao();
+    let cash = open_account(&dao, "现金", 100.0);
+    let bank = open_account(&dao, "银行卡", 50.0);
+    // 归档银行卡（会产生归档清零流水，但仍应可审查）
+    archive_account(&dao, bank.id).unwrap();
+
+    // 记一笔支出并作废，再手工调余额
+    let bill = create_bill(&dao, &new_bill("expense", 30.0, cash.id, None)).unwrap();
+    void_bill(&dao, bill.id).unwrap();
+    update_account(
+        &dao,
+        cash.id,
+        &UpdateAccountRequest {
+            name: None,
+            account_type: None,
+            balance: Some(125.0),
+            color: None,
+            description: None,
+        },
+    )
+    .unwrap();
+
+    // 1. 全账户查询（含已归档账户）：共 6 条流水（cash 4 条 + bank 2 条），按 id DESC
+    let all = list_account_flows(&dao, &HashMap::new()).unwrap();
+    assert!(all.selected_account.is_none());
+    assert_eq!(all.accounts.len(), 2);
+    assert!(all.accounts.iter().any(|a| a.id == bank.id && a.archived));
+    assert_eq!(all.total, 6);
+    assert_eq!(all.flows.len(), 6);
+
+    // 2. 单账户查询（cash）：按 seq DESC，并附带流水链校验（应无异常）
+    let mut cash_query = HashMap::new();
+    cash_query.insert("accountId".to_string(), cash.id.to_string());
+    let cash_res = list_account_flows(&dao, &cash_query).unwrap();
+    let selected = cash_res.selected_account.as_ref().unwrap();
+    assert_eq!(selected.id, cash.id);
+    assert_eq!(selected.balance, 125.0);
+    assert!(cash_res.chain_issues.is_empty());
+    assert_eq!(cash_res.total, 4);
+    let seqs: Vec<i64> = cash_res.flows.iter().map(|f| f.seq).collect();
+    assert_eq!(seqs, vec![4, 3, 2, 1]);
+
+    // 冲销流水应携带已作废账单摘要（status == 1）与 reversal_of
+    let reversal = &cash_res.flows[1];
+    assert_eq!(reversal.flow_type, "reversal");
+    assert_eq!(reversal.amount, 30.0);
+    assert!(reversal.reversal_of.is_some());
+    let summary = reversal.bill_summary.as_ref().expect("should include voided bill summary");
+    assert_eq!(summary.bill_type, "expense");
+    assert_eq!(summary.description, "午饭");
+    assert_eq!(summary.status, 1);
+
+    // 3. 查询已归档账户的流水（bank）：2 条（opening + adjust 清零），流水链仍完整
+    let mut bank_query = HashMap::new();
+    bank_query.insert("accountId".to_string(), bank.id.to_string());
+    let bank_res = list_account_flows(&dao, &bank_query).unwrap();
+    assert!(bank_res.selected_account.as_ref().unwrap().archived);
+    assert!(bank_res.chain_issues.is_empty());
+    assert_eq!(bank_res.total, 2);
+
+    // 4. 按 billId 追踪该账单引发的全部流水（入账 + 作废冲销）
+    let mut bill_query = HashMap::new();
+    bill_query.insert("billId".to_string(), bill.id.to_string());
+    let traced = list_account_flows(&dao, &bill_query).unwrap();
+    assert_eq!(traced.total, 2);
+
+    // 5. 按类型筛选与分页
+    let mut filter_query = HashMap::new();
+    filter_query.insert("accountId".to_string(), cash.id.to_string());
+    filter_query.insert("flowType".to_string(), "adjust".to_string());
+    let filtered = list_account_flows(&dao, &filter_query).unwrap();
+    assert_eq!(filtered.total, 1);
+    assert_eq!(filtered.flows[0].amount, 25.0);
+
+    let mut page_query = HashMap::new();
+    page_query.insert("accountId".to_string(), cash.id.to_string());
+    page_query.insert("page".to_string(), "2".to_string());
+    page_query.insert("pageSize".to_string(), "2".to_string());
+    let paged = list_account_flows(&dao, &page_query).unwrap();
+    assert_eq!(paged.total, 4);
+    assert_eq!(paged.flows.len(), 2);
+    assert_eq!((paged.flows[0].seq, paged.flows[1].seq), (2, 1));
+
+    // 6. 不存在的账户返回 NotFound
+    let mut bad_query = HashMap::new();
+    bad_query.insert("accountId".to_string(), "9999".to_string());
+    assert!(matches!(
+        list_account_flows(&dao, &bad_query),
+        Err(AccountError::NotFound)
+    ));
 }
