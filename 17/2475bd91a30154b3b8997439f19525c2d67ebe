@@ -1,0 +1,20 @@
+app/src/controller/account.rs
+  h_265aca826d0575 3-4,11-12,15,70-139,392-584
+app/src/ledger_tests.rs
+  h_265aca826d0575 3-4,15-16,321-414
+app/src/main.rs
+  h_265aca826d0575 110
+app/src/utils/auth_db.rs
+  h_265aca826d0575 61-66
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "172475bd91a30154b3b8997439f19525c2d67ebe",
+  "prompts": {},
+  "humans": {
+    "h_265aca826d0575": {
+      "author": "Jachin <jachinq@163.com>"
+    }
+  }
+}
